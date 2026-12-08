@@ -1,0 +1,23 @@
+//! Pure domain model: tracks, playlists, the playback queue, and appearance settings.
+//!
+//! Nothing in this module performs I/O, so everything here is unit-testable in isolation.
+
+pub mod playlist;
+pub mod queue;
+pub mod theme;
+pub mod track;
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub use playlist::{Playlist, PlaylistError, PlaylistId, PlaylistStore};
+pub use queue::{PlaybackQueue, PreviousAction, RepeatMode};
+pub use theme::ThemeMode;
+pub use track::{
+	AlbumSummary, ArtistSummary, ArtworkAsset, ArtworkId, SortField, SortOrder, Track, TrackId, album_summaries,
+	artist_summaries, format_duration, sorted_tracks,
+};
+
+/// Current time in seconds since the Unix epoch (0 if the system clock is before 1970).
+pub fn now_epoch_secs() -> u64 {
+	SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
