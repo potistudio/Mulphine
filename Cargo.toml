@@ -1,0 +1,19 @@
+[package]
+name = "mulphine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85.0"
+description = "A beautiful and smart music player. (supports Windows, macOS, Linux, Android, and iOS)"
+license = "MIT"
+publish = false
+
+[profile.dev]
+debug = false
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true
