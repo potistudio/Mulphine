@@ -20,7 +20,7 @@ use super::queue_drawer::QueueDrawer;
 use super::sidebar::Sidebar;
 use super::widgets::TrackRows;
 use super::window_background;
-use crate::audio::metadata::{FALLBACK_ACCENT_RGB, SUPPORTED_EXTENSIONS};
+use crate::audio::metadata::FALLBACK_ACCENT_RGB;
 use crate::audio::{AudioBackend, AudioEngine, read_track_metadata, scan_paths};
 use crate::domain::{
 	AlbumSummary, ArtistSummary, ArtworkAsset, ArtworkId, PlaylistId, ThemeMode, TrackId, sorted_tracks,
@@ -227,8 +227,6 @@ pub struct Ctx {
 	pub pending_volume: Signal<Option<f32>>,
 	/// Identifies the latest scheduled volume commit; older ones are skipped.
 	volume_seq: CopyValue<u64>,
-	/// `true` from opening a file dialog until its import finished.
-	import_busy: CopyValue<bool>,
 	saver: CopyValue<Option<SaveHandle>>,
 	toast_seq: CopyValue<u64>,
 	/// Wakes the toast timer after the toast list changed.
@@ -671,46 +669,18 @@ impl Ctx {
 
 	// ----- Import -----
 
-	/// Lets the user pick audio files and imports them.
-	pub fn import_files(self) {
-		self.run_import(async {
-			rfd::AsyncFileDialog::new()
-				.set_title("ファイルを追加")
-				.add_filter("オーディオファイル", SUPPORTED_EXTENSIONS)
-				.pick_files()
-				.await
-				.map(|files| files.iter().map(|f| f.path().to_path_buf()).collect())
-		});
-	}
-
-	/// Lets the user pick a folder and imports every audio file inside it.
-	pub fn import_folder(self) {
-		self.run_import(async {
-			rfd::AsyncFileDialog::new()
-				.set_title("フォルダを追加")
-				.pick_folder()
-				.await
-				.map(|folder| vec![folder.path().to_path_buf()])
-		});
-	}
-
-	fn run_import(self, pick: impl Future<Output = Option<Vec<PathBuf>>> + 'static) {
-		let mut busy = self.import_busy;
-		if *busy.peek() {
+	/// Imports the files and folders the user picked; ignored while another import is running.
+	pub fn import(self, paths: Vec<PathBuf>) {
+		let mut importing = self.importing;
+		if paths.is_empty() || *importing.peek() {
 			return;
 		}
-		busy.set(true);
-		Self::spawn_in_app(async move {
-			if let Some(paths) = pick.await {
-				self.import_paths(paths).await;
-			}
-			busy.set(false);
-		});
+		importing.set(true);
+		Self::spawn_in_app(async move { self.import_paths(paths).await });
 	}
 
 	async fn import_paths(self, paths: Vec<PathBuf>) {
 		let mut importing = self.importing;
-		importing.set(true);
 		let scanned = tokio::task::spawn_blocking(move || {
 			let files = scan_paths(&paths);
 			let mut imported = Vec::with_capacity(files.len());
@@ -963,7 +933,6 @@ fn create_ctx(engine: AudioEngine) -> (Ctx, Option<StoragePaths>, Vec<String>) {
 		artists,
 		pending_volume: Signal::new(None),
 		volume_seq: CopyValue::new(0),
-		import_busy: CopyValue::new(false),
 		saver: CopyValue::new(None),
 		toast_seq: CopyValue::new(0),
 		toast_wake: CopyValue::new(None),

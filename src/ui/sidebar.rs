@@ -4,6 +4,7 @@ use dioxus::prelude::*;
 
 use super::app::{Modal, Route, use_ctx};
 use super::icons;
+use super::widgets::{ImportButton, ImportKind};
 use crate::domain::{PlaylistId, ThemeMode};
 
 #[component]
@@ -104,17 +105,17 @@ pub fn Sidebar() -> Element {
 					}
 				}
 				div { class: "import-actions",
-					button {
+					ImportButton {
+						kind: ImportKind::Files,
 						class: "import-button",
 						disabled: importing,
-						onclick: move |_| ctx.import_files(),
 						{icons::file_audio()}
 						span { "ファイルを追加" }
 					}
-					button {
+					ImportButton {
+						kind: ImportKind::Folders,
 						class: "import-button",
 						disabled: importing,
-						onclick: move |_| ctx.import_folder(),
 						{icons::folder()}
 						span { "フォルダを追加" }
 					}

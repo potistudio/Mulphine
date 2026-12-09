@@ -8,8 +8,8 @@ use dioxus::prelude::*;
 use super::app::{Modal, Route, use_ctx};
 use super::icons;
 use super::widgets::{
-	Artwork, PlaylistSlot, RowLead, TrackListHeader, TrackRow, TrackRows, artist_key, summary_line, use_drag_state,
-	use_playback_marker,
+	Artwork, ImportButton, ImportKind, PlaylistSlot, RowLead, TrackListHeader, TrackRow, TrackRows, artist_key,
+	summary_line, use_drag_state, use_playback_marker,
 };
 use crate::domain::{
 	AlbumSummary, ArtistSummary, ArtworkId, PlaylistId, SortField, SortOrder, Track, TrackId, contains_ignore_case,
@@ -765,17 +765,17 @@ fn EmptyLibrary() -> Element {
 					"あなただけのライブラリを作りましょう。"
 				}
 				div { class: "welcome-actions",
-					button {
+					ImportButton {
+						kind: ImportKind::Files,
 						class: "button primary large",
 						disabled: importing,
-						onclick: move |_| ctx.import_files(),
 						{icons::file_audio()}
 						span { "ファイルを追加" }
 					}
-					button {
+					ImportButton {
+						kind: ImportKind::Folders,
 						class: "button secondary large",
 						disabled: importing,
-						onclick: move |_| ctx.import_folder(),
 						{icons::folder()}
 						span { "フォルダを追加" }
 					}

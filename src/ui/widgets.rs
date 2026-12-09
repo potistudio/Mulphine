@@ -1,11 +1,13 @@
 //! Small building blocks shared by several screens.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dioxus::prelude::*;
 
 use super::app::{Route, TrackMenu, use_ctx};
 use super::icons;
+use crate::audio::metadata::SUPPORTED_EXTENSIONS;
 use crate::domain::{ArtworkId, PlaylistId, Track, TrackId, format_duration};
 
 /// An immutable list of tracks shared between renders without copying the tracks.
@@ -597,6 +599,55 @@ pub fn TrackListHeader(#[props(default = true)] show_album: bool, #[props(defaul
 				"aria-label": "再生時間",
 				{icons::clock()}
 			}
+		}
+	}
+}
+
+/// What an [`ImportButton`] lets the user pick.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ImportKind {
+	/// Audio files.
+	Files,
+	/// Folders, scanned for audio files.
+	Folders,
+}
+
+/// A button that opens the native file or folder picker and imports what the user picked.
+///
+/// Dioxus desktop opens the native picker when an `<input type="file">` is clicked, so the button
+/// clicks a hidden one.
+#[component]
+pub fn ImportButton(kind: ImportKind, class: &'static str, disabled: bool, children: Element) -> Element {
+	let ctx = use_ctx();
+	let input_id = use_hook(|| {
+		static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+		format!("import-input-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed))
+	});
+	let accept = use_hook(|| {
+		SUPPORTED_EXTENSIONS
+			.iter()
+			.map(|ext| format!(".{ext}"))
+			.collect::<Vec<_>>()
+			.join(",")
+	});
+	let click_input = format!("document.getElementById('{input_id}').click()");
+	rsx! {
+		button {
+			class,
+			disabled,
+			onclick: move |_| {
+				document::eval(&click_input);
+			},
+			{children}
+		}
+		input {
+			id: input_id,
+			r#type: "file",
+			hidden: true,
+			multiple: true,
+			directory: kind == ImportKind::Folders,
+			accept,
+			onchange: move |evt| ctx.import(evt.files().iter().map(dioxus::html::FileData::path).collect()),
 		}
 	}
 }
