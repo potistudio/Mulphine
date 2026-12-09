@@ -52,6 +52,45 @@ Mulphine は、Apple Music に着想を得たシンプルで美しい音楽プ�
 - キーボードでフォーカスしたボタンや選択肢では、`Space` / `Enter` が本来の操作として働きます。
 - ダイアログ・メニューや再生中プレーヤーを開いている間は、`Tab` のフォーカスがその中に留まります（再生中プレーヤーと同時に開いている再生キューを含みます）。
 
+## インストール
+
+[Releases](https://github.com/potistudio/Mulphine/releases) から、お使いの環境に合ったファイルをダウンロードします。
+
+| OS | ファイル |
+| --- | --- |
+| macOS（Apple シリコン / Intel 共通） | `mulphine-<バージョン>-macos-universal.dmg` |
+| Windows（x64） | `mulphine-<バージョン>-x86_64-pc-windows-msvc.zip` |
+| Windows（ARM） | `mulphine-<バージョン>-aarch64-pc-windows-msvc.zip` |
+| Linux（x64） | `mulphine-<バージョン>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux（ARM） | `mulphine-<バージョン>-aarch64-unknown-linux-gnu.tar.gz` |
+
+### macOS
+
+1. ダウンロードした `.dmg` を開き、`Mulphine` を「アプリケーション」フォルダへドラッグします。
+2. 「アプリケーション」フォルダの `Mulphine` をダブルクリックします。
+
+Mulphine は Apple の公証を受けていないため、初回起動時に「開けませんでした」という警告が表示されます。次の手順で一度だけ許可すると、以降は通常どおり起動できます。
+
+**macOS 15 Sequoia 以降**
+
+1. 警告で「完了」を押して閉じます。
+2. 「システム設定」→「プライバシーとセキュリティ」を開き、下までスクロールします。
+3. 「"Mulphine" は Mac を保護するためにブロックされました」の横にある「このまま開く」を押し、パスワードまたは Touch ID で認証します。
+4. 再度表示される確認で「このまま開く」を押します。
+
+**macOS 14 Sonoma 以前**
+
+Finder で `Mulphine` を右クリック（または `control` + クリック）して「開く」を選び、確認で「開く」を押します。
+
+<details>
+<summary>ターミナルで許可する場合</summary>
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Mulphine.app
+```
+
+</details>
+
 ## 開発
 
 ### 必要環境
