@@ -50,11 +50,6 @@ pub fn use_playback_marker() -> Memo<(Option<TrackId>, bool)> {
 	})
 }
 
-/// Identifies an album in [`Route::AlbumDetail`], matching how albums are grouped.
-pub fn album_key(title: &str, album_artist: &str) -> String {
-	format!("{}\u{1f}{}", title.to_lowercase(), album_artist.to_lowercase())
-}
-
 /// Identifies an artist in [`Route::ArtistDetail`], matching how artists are grouped.
 pub fn artist_key(name: &str) -> String {
 	name.to_lowercase()
@@ -395,7 +390,7 @@ pub fn TrackRow(
 	let mut more_button = use_signal(|| None::<Rc<MountedData>>);
 	let id = track.id;
 	let duration = format_duration(track.duration_secs);
-	let album_route = Route::AlbumDetail(album_key(&track.album, track.display_album_artist()));
+	let album_route = Route::AlbumDetail(track.album_key());
 	let artist_route = Route::ArtistDetail(artist_key(&track.artist));
 	let playlist = slot.map(|s| s.playlist_id);
 	let class = format!(
@@ -639,11 +634,6 @@ mod tests {
 
 	#[test]
 	fn keys_are_case_insensitive() {
-		assert_eq!(
-			album_key("Abbey Road", "The Beatles"),
-			album_key("abbey road", "THE BEATLES")
-		);
-		assert_ne!(album_key("A", "B"), album_key("AB", ""));
 		assert_eq!(artist_key("Aimer"), "aimer");
 	}
 }

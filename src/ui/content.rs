@@ -8,8 +8,8 @@ use dioxus::prelude::*;
 use super::app::{Modal, Route, use_ctx};
 use super::icons;
 use super::widgets::{
-	Artwork, PlaylistSlot, RowLead, TrackListHeader, TrackRow, TrackRows, album_key, artist_key, summary_line,
-	use_drag_state, use_playback_marker,
+	Artwork, PlaylistSlot, RowLead, TrackListHeader, TrackRow, TrackRows, artist_key, summary_line, use_drag_state,
+	use_playback_marker,
 };
 use crate::domain::{
 	AlbumSummary, ArtistSummary, ArtworkId, PlaylistId, SortField, SortOrder, Track, TrackId, contains_ignore_case,
@@ -227,7 +227,7 @@ fn AllSongs() -> Element {
 #[component]
 fn AlbumCard(album: AlbumSummary) -> Element {
 	let ctx = use_ctx();
-	let route = Route::AlbumDetail(album_key(&album.title, &album.artist));
+	let route = Route::AlbumDetail(album.key.clone());
 	let ids = album.track_ids.clone();
 	rsx! {
 		div { class: "album-card",
@@ -272,7 +272,7 @@ fn Albums() -> Element {
 		}
 		div { class: "card-grid",
 			for album in albums.read().iter().cloned() {
-				AlbumCard { key: "{album_key(&album.title, &album.artist)}", album }
+				AlbumCard { key: "{album.key}", album }
 			}
 		}
 	}
@@ -293,14 +293,10 @@ fn library_tracks(ctx: super::app::Ctx, ids: &[TrackId]) -> Vec<Rc<Track>> {
 fn AlbumDetail(album: String) -> Element {
 	let ctx = use_ctx();
 	let found = use_memo(use_reactive!(|album| {
-		ctx.albums
-			.read()
-			.iter()
-			.find(|a| album_key(&a.title, &a.artist) == album)
-			.map(|summary| {
-				let tracks = TrackRows::new(library_tracks(ctx, &summary.track_ids));
-				(summary.clone(), tracks)
-			})
+		ctx.albums.read().iter().find(|a| a.key == album).map(|summary| {
+			let tracks = TrackRows::new(library_tracks(ctx, &summary.track_ids));
+			(summary.clone(), tracks)
+		})
 	}));
 	let found = found();
 	let Some((summary, tracks)) = found else {
@@ -320,10 +316,14 @@ fn AlbumDetail(album: String) -> Element {
 			div { class: "hero-info",
 				span { class: "eyebrow", "アルバム" }
 				h1 { class: "hero-title", "{summary.title}" }
-				button {
-					class: "hero-artist link",
-					onclick: move |_| ctx.navigate(artist_route.clone()),
-					"{summary.artist}"
+				if summary.various_artists {
+					span { class: "hero-artist plain", "{summary.artist}" }
+				} else {
+					button {
+						class: "hero-artist link",
+						onclick: move |_| ctx.navigate(artist_route.clone()),
+						"{summary.artist}"
+					}
 				}
 				p { class: "hero-meta", "{meta}" }
 				div { class: "hero-actions",
@@ -411,7 +411,7 @@ fn ArtistDetail(artist: String) -> Element {
 
 	let mut groups: Vec<AlbumGroup> = Vec::new();
 	for (index, track) in tracks.iter().enumerate() {
-		let key = album_key(&track.album, track.display_album_artist());
+		let key = track.album_key();
 		match groups.last_mut() {
 			Some(group) if group.route == Route::AlbumDetail(key.clone()) => {
 				if group.artwork_id.is_none() {
@@ -725,7 +725,7 @@ fn SearchResults() -> Element {
 				h2 { class: "section-title", "アルバム" }
 				div { class: "card-grid compact",
 					for album in albums {
-						AlbumCard { key: "{album_key(&album.title, &album.artist)}", album }
+						AlbumCard { key: "{album.key}", album }
 					}
 				}
 			}

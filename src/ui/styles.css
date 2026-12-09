@@ -1616,6 +1616,10 @@ p {
 	text-align: left;
 }
 
+.hero-artist.plain {
+	color: var(--text-secondary);
+}
+
 .hero-description {
 	max-width: 620px;
 	color: var(--text-secondary);

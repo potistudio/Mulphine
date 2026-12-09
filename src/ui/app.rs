@@ -59,7 +59,7 @@ pub const DRAWER_EXIT: Duration = Duration::from_millis(460);
 pub enum Route {
 	AllSongs,
 	Albums,
-	/// Album identified by [`super::widgets::album_key`].
+	/// Album identified by [`crate::domain::Track::album_key`].
 	AlbumDetail(String),
 	Artists,
 	/// Artist identified by [`super::widgets::artist_key`].

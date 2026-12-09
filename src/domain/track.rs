@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -56,9 +56,28 @@ pub struct Track {
 impl Track {
 	/// Artist credited for the album: the album artist when present, otherwise the track artist.
 	pub fn display_album_artist(&self) -> &str {
-		match self.album_artist.as_deref() {
-			Some(name) if !name.trim().is_empty() => name,
-			_ => &self.artist,
+		self.tagged_album_artist().unwrap_or(&self.artist)
+	}
+
+	/// Album artist read from the tags, or `None` when the tag is missing or blank.
+	fn tagged_album_artist(&self) -> Option<&str> {
+		self.album_artist.as_deref().filter(|name| !name.trim().is_empty())
+	}
+
+	/// Identifies the album the track belongs to; tracks with equal keys form one album.
+	///
+	/// With an album artist tag, the key is the album title plus that artist. Without one, the
+	/// track artist cannot be used, because compilations credit a different artist on every
+	/// track. The key is then the album title plus the album folder (see [`album_folder`]).
+	/// Text is compared case-insensitively.
+	pub fn album_key(&self) -> String {
+		let album = self.album.to_lowercase();
+		match self.tagged_album_artist() {
+			Some(artist) => format!("{album}\u{1f}artist\u{1f}{}", artist.to_lowercase()),
+			None => format!(
+				"{album}\u{1f}folder\u{1f}{}",
+				album_folder(&self.path).to_string_lossy().to_lowercase()
+			),
 		}
 	}
 
@@ -78,6 +97,35 @@ impl Track {
 				.any(|field| contains_ignore_case(field, query_lower))
 	}
 }
+
+/// Folder that holds an album: the parent folder of `path`, or its grandparent when the parent is
+/// a disc folder such as `Disc 2` or `CD1`.
+fn album_folder(path: &Path) -> &Path {
+	let Some(parent) = path.parent() else {
+		return Path::new("");
+	};
+	let is_disc_folder = parent
+		.file_name()
+		.is_some_and(|name| is_disc_folder_name(&name.to_string_lossy()));
+	match parent.parent() {
+		Some(grandparent) if is_disc_folder => grandparent,
+		_ => parent,
+	}
+}
+
+/// Returns `true` for folder names like `Disc 1`, `disk_2`, or `CD03` (case-insensitive).
+fn is_disc_folder_name(name: &str) -> bool {
+	let name = name.trim().to_lowercase();
+	["disc", "disk", "cd"].iter().any(|prefix| {
+		name.strip_prefix(prefix).is_some_and(|rest| {
+			let number = rest.trim_start_matches([' ', '_', '-', '.']);
+			!number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+		})
+	})
+}
+
+/// Artist shown for an album whose tracks have different artists and no album artist tag.
+pub const VARIOUS_ARTISTS: &str = "さまざまなアーティスト";
 
 /// Trims and lowercases a search query for [`Track::matches_query_lower`].
 pub fn normalize_query(query: &str) -> String {
@@ -144,11 +192,16 @@ impl SortOrder {
 	}
 }
 
-/// An album derived from the tracks sharing the same album title and album artist.
+/// An album derived from the tracks sharing the same [`Track::album_key`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlbumSummary {
+	/// [`Track::album_key`] shared by every track of the album.
+	pub key: String,
 	pub title: String,
+	/// Album artist tag, the track artist shared by every track, or [`VARIOUS_ARTISTS`].
 	pub artist: String,
+	/// `true` when [`Self::artist`] is [`VARIOUS_ARTISTS`].
+	pub various_artists: bool,
 	pub artwork_id: Option<ArtworkId>,
 	/// Tracks ordered by disc number, track number, then title.
 	pub track_ids: Vec<TrackId>,
@@ -214,7 +267,7 @@ struct SortKey<'a> {
 	title: String,
 	/// Lowercased artist ([`SortField::Artist`]) or album title ([`SortField::Album`]).
 	primary: String,
-	/// Lowercased album title ([`SortField::Artist`]) or album artist ([`SortField::Album`]).
+	/// Lowercased album title ([`SortField::Artist`]) or [`Track::album_key`] ([`SortField::Album`]).
 	secondary: String,
 }
 
@@ -222,7 +275,7 @@ impl<'a> SortKey<'a> {
 	fn new(track: &'a Track, field: SortField) -> Self {
 		let (primary, secondary) = match field {
 			SortField::Artist => (track.artist.to_lowercase(), track.album.to_lowercase()),
-			SortField::Album => (track.album.to_lowercase(), track.display_album_artist().to_lowercase()),
+			SortField::Album => (track.album.to_lowercase(), track.album_key()),
 			SortField::AddedAt | SortField::Title | SortField::Duration => (String::new(), String::new()),
 		};
 		Self {
@@ -256,8 +309,8 @@ fn cmp_keyed_album_position(a: &SortKey<'_>, b: &SortKey<'_>) -> Ordering {
 /// Returns the tracks sorted by `field` in the given `order`.
 ///
 /// Ties are broken by album position and path so that the result is deterministic.
-/// [`SortField::Album`] orders albums by title, then album artist, so two albums with the same
-/// title by different artists never interleave. It only reverses the album order for
+/// [`SortField::Album`] orders albums by title, then [`Track::album_key`], so two albums with the
+/// same title never interleave. It only reverses the album order for
 /// [`SortOrder::Desc`]: tracks inside each album always keep their natural disc and track number
 /// order.
 pub fn sorted_tracks<'a, I>(tracks: I, field: SortField, order: SortOrder) -> Vec<&'a Track>
@@ -278,14 +331,9 @@ where
 				cmp_keyed(&a.primary, &x.artist, &b.primary, &y.artist)
 					.then_with(|| cmp_keyed(&a.secondary, &x.album, &b.secondary, &y.album)),
 			),
-			SortField::Album => apply_order(cmp_keyed(&a.primary, &x.album, &b.primary, &y.album).then_with(|| {
-				cmp_keyed(
-					&a.secondary,
-					x.display_album_artist(),
-					&b.secondary,
-					y.display_album_artist(),
-				)
-			})),
+			SortField::Album => apply_order(
+				cmp_keyed(&a.primary, &x.album, &b.primary, &y.album).then_with(|| a.secondary.cmp(&b.secondary)),
+			),
 			SortField::Duration => apply_order(x.duration_secs.total_cmp(&y.duration_secs)),
 		};
 		primary
@@ -295,34 +343,46 @@ where
 	keyed.into_iter().map(|key| key.track).collect()
 }
 
-/// Groups tracks into albums keyed by (album title, album artist), compared case-insensitively.
+/// Groups tracks into albums by [`Track::album_key`].
 ///
 /// Albums are sorted by title, then artist. The first available artwork in track order is used.
 pub fn album_summaries<'a, I>(tracks: I) -> Vec<AlbumSummary>
 where
 	I: IntoIterator<Item = &'a Track>,
 {
-	let mut groups: HashMap<(String, String), Vec<&Track>> = HashMap::new();
+	let mut groups: HashMap<String, Vec<&Track>> = HashMap::new();
 	for track in tracks {
-		let key = (track.album.to_lowercase(), track.display_album_artist().to_lowercase());
-		groups.entry(key).or_default().push(track);
+		groups.entry(track.album_key()).or_default().push(track);
 	}
 
 	let mut albums: Vec<AlbumSummary> = groups
-		.into_values()
-		.map(|mut members| {
+		.into_iter()
+		.map(|(key, mut members)| {
 			members.sort_by(|a, b| cmp_album_position(a, b).then_with(|| cmp_stable_identity(a, b)));
 			let first = members[0];
+			let shared_artist = members
+				.iter()
+				.all(|t| t.display_album_artist().to_lowercase() == first.display_album_artist().to_lowercase());
 			AlbumSummary {
+				key,
 				title: first.album.clone(),
-				artist: first.display_album_artist().to_owned(),
+				artist: if shared_artist {
+					first.display_album_artist().to_owned()
+				} else {
+					VARIOUS_ARTISTS.to_owned()
+				},
+				various_artists: !shared_artist,
 				artwork_id: members.iter().find_map(|t| t.artwork_id.clone()),
 				track_ids: members.iter().map(|t| t.id).collect(),
 				total_duration_secs: members.iter().map(|t| t.duration_secs.max(0.0)).sum(),
 			}
 		})
 		.collect();
-	albums.sort_by(|a, b| cmp_text(&a.title, &b.title).then_with(|| cmp_text(&a.artist, &b.artist)));
+	albums.sort_by(|a, b| {
+		cmp_text(&a.title, &b.title)
+			.then_with(|| cmp_text(&a.artist, &b.artist))
+			.then_with(|| a.key.cmp(&b.key))
+	});
 	albums
 }
 
@@ -338,17 +398,20 @@ where
 
 	let mut artists: Vec<ArtistSummary> = groups
 		.into_values()
-		.map(|mut members| {
-			members.sort_by(|a, b| {
+		.map(|members| {
+			let mut keyed: Vec<(String, &Track)> = members.into_iter().map(|t| (t.album_key(), t)).collect();
+			keyed.sort_by(|(key_a, a), (key_b, b)| {
 				cmp_text(&a.album, &b.album)
+					.then_with(|| key_a.cmp(key_b))
 					.then_with(|| cmp_album_position(a, b))
 					.then_with(|| cmp_stable_identity(a, b))
 			});
-			let mut albums: Vec<String> = members.iter().map(|t| t.album.to_lowercase()).collect();
-			albums.dedup();
+			let mut album_keys: Vec<&str> = keyed.iter().map(|(key, _)| key.as_str()).collect();
+			album_keys.dedup();
+			let members: Vec<&Track> = keyed.iter().map(|&(_, t)| t).collect();
 			ArtistSummary {
 				name: members[0].artist.clone(),
-				album_count: albums.len(),
+				album_count: album_keys.len(),
 				track_ids: members.iter().map(|t| t.id).collect(),
 				artwork_id: members.iter().find_map(|t| t.artwork_id.clone()),
 			}
@@ -512,6 +575,7 @@ pub(crate) mod tests {
 	#[test]
 	fn groups_albums_by_title_and_album_artist() {
 		let mut t1 = track("One", "Singer", "Record");
+		t1.album_artist = Some("singer".to_owned());
 		t1.track_number = Some(2);
 		t1.duration_secs = 100.0;
 		let mut t2 = track("Two", "Guest", "record");
@@ -533,6 +597,62 @@ pub(crate) mod tests {
 		assert_eq!(record.track_ids, vec![t2.id, t1.id]);
 		assert_eq!(record.total_duration_secs, 150.0);
 		assert_eq!(record.artwork_id, Some(ArtworkId("cover".to_owned())));
+	}
+
+	#[test]
+	fn compilation_without_album_artist_is_one_album_per_folder() {
+		let mut tracks: Vec<Track> = ["Alpha", "Beta", "Gamma"]
+			.iter()
+			.enumerate()
+			.map(|(index, artist)| {
+				let mut t = track(&format!("Song {index}"), artist, "All Nighter");
+				t.path = PathBuf::from(format!("/music/All Nighter/{index:02}.flac"));
+				t.track_number = Some(3 - index as u32);
+				t
+			})
+			.collect();
+		let mut other_folder = track("Elsewhere", "Alpha", "All Nighter");
+		other_folder.path = PathBuf::from("/music/Another/All Nighter.flac");
+		tracks.push(other_folder);
+
+		let albums = album_summaries(&tracks);
+		assert_eq!(albums.len(), 2);
+		let compilation = albums.iter().find(|a| a.track_ids.len() == 3).unwrap();
+		assert_eq!(compilation.artist, VARIOUS_ARTISTS);
+		assert!(compilation.various_artists);
+		assert_eq!(compilation.track_ids, vec![tracks[2].id, tracks[1].id, tracks[0].id]);
+		let single = albums.iter().find(|a| a.track_ids.len() == 1).unwrap();
+		assert_eq!(single.artist, "Alpha");
+		assert!(!single.various_artists);
+
+		let sorted = sorted_tracks(&tracks[..3], SortField::Album, SortOrder::Asc);
+		assert_eq!(titles(&sorted), ["Song 2", "Song 1", "Song 0"]);
+	}
+
+	#[test]
+	fn disc_folders_belong_to_the_parent_album() {
+		let mut one = track("One", "A", "Double");
+		one.path = PathBuf::from("/music/Double/Disc 1/01.flac");
+		let mut two = track("Two", "B", "Double");
+		two.path = PathBuf::from("/music/Double/CD2/01.flac");
+		assert_eq!(one.album_key(), two.album_key());
+		assert_eq!(album_summaries(&[one, two]).len(), 1);
+
+		assert!(is_disc_folder_name("Disc 1"));
+		assert!(is_disc_folder_name("disk_02"));
+		assert!(is_disc_folder_name("CD3"));
+		assert!(!is_disc_folder_name("CD"));
+		assert!(!is_disc_folder_name("Discovery"));
+	}
+
+	#[test]
+	fn album_artist_tag_groups_across_folders() {
+		let mut one = track("One", "A", "Record");
+		one.album_artist = Some("Band".to_owned());
+		let mut two = track("Two", "B", "record");
+		two.album_artist = Some("BAND".to_owned());
+		assert_ne!(one.path.parent(), two.path.parent());
+		assert_eq!(one.album_key(), two.album_key());
 	}
 
 	#[test]

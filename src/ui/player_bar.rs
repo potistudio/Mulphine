@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 
 use super::app::{Route, use_ctx};
 use super::icons;
-use super::widgets::{Artwork, Scrubber, VolumeControl, album_key, artist_key};
+use super::widgets::{Artwork, Scrubber, VolumeControl, artist_key};
 use crate::domain::{ArtworkId, RepeatMode};
 
 /// Largest queue length the badge spells out.
@@ -33,7 +33,7 @@ pub fn use_now_playing() -> Memo<Option<NowPlayingInfo>> {
 			artwork_id: track.artwork_id.clone(),
 			duration_secs: track.duration_secs,
 			artist_route: Route::ArtistDetail(artist_key(&track.artist)),
-			album_route: Route::AlbumDetail(album_key(&track.album, track.display_album_artist())),
+			album_route: Route::AlbumDetail(track.album_key()),
 		})
 	})
 }
