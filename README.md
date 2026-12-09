@@ -56,7 +56,7 @@ Mulphine は、Apple Music に着想を得たシンプルで美しい音楽プ�
 
 ### 必要環境
 
-- Rust 1.92.0 以降（edition 2024）
+- Rust 1.89.0 以降（edition 2024）
 - リポジトリには `rust-toolchain.toml` が含まれており、指定されたツールチェーンが自動的に使用されます。
 
 ### ビルド
