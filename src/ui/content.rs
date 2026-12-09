@@ -347,7 +347,7 @@ fn Artists() -> Element {
 		header { class: "page-header",
 			div { class: "page-heading",
 				h1 { class: "page-title", "アーティスト" }
-				p { class: "page-subtitle", "{count}人" }
+				p { class: "page-subtitle", "{count}組" }
 			}
 		}
 		div { class: "card-grid artists",
@@ -745,7 +745,10 @@ fn EmptyLibrary() -> Element {
 						"読み込み中…"
 					}
 				} else {
-					p { class: "welcome-hint", "MP3・AAC・ALAC・FLAC・WAV・AIFF・Ogg Vorbis に対応しています" }
+					p {
+						class: "welcome-hint",
+						"MP3・AAC・ALAC（M4A）・FLAC・WAV・AIFF・Ogg Vorbis に対応しています。"
+					}
 				}
 			}
 		}

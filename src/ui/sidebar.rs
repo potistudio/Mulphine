@@ -169,7 +169,7 @@ fn SearchField() -> Element {
 				id: "mulphine-search",
 				r#type: "text",
 				placeholder: "検索",
-				"aria-label": "曲、アルバム、アーティストを検索",
+				"aria-label": "曲名・アーティスト・アルバムで検索",
 				autocomplete: "off",
 				spellcheck: "false",
 				value: "{value}",
@@ -222,8 +222,8 @@ fn PlaylistItem(id: PlaylistId, name: String, count: usize, active: bool) -> Ele
 			span { class: "nav-item-actions",
 				button {
 					class: "icon-button tiny",
-					title: "名前を変更",
-					"aria-label": "{name}の名前を変更",
+					title: "編集",
+					"aria-label": "{name}を編集",
 					onclick: move |event| {
 						event.stop_propagation();
 						ctx.open_modal(Modal::EditPlaylist(id));

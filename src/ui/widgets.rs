@@ -132,7 +132,7 @@ pub fn VolumeControl(#[props(default, into)] class: String) -> Element {
 	let (volume, muted) = levels();
 	let shown = preview().unwrap_or(if muted { 0.0 } else { volume });
 	let percent = shown * 100.0;
-	let label = if muted { "消音を解除" } else { "消音" };
+	let label = if muted { "ミュートを解除" } else { "ミュート" };
 
 	rsx! {
 		div { class: "volume {class}",

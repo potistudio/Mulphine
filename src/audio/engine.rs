@@ -191,7 +191,7 @@ impl AudioEngine {
 		let worker = match worker {
 			Ok(handle) => Some(handle),
 			Err(err) => {
-				lock(&snapshot).last_error = Some(format!("音声スレッドを開始できませんでした: {err}"));
+				lock(&snapshot).last_error = Some(format!("オーディオ再生を初期化できませんでした: {err}"));
 				None
 			}
 		};
@@ -644,8 +644,9 @@ fn probe_duration(path: &Path) -> Option<Duration> {
 
 /// Opens and decodes an audio file.
 fn open_source(path: &Path) -> Result<Decoder<BufReader<File>>, String> {
-	let file = File::open(path).map_err(|err| format!("ファイルを開けませんでした ({}): {err}", path.display()))?;
-	Decoder::new(BufReader::new(file)).map_err(|err| format!("デコードできませんでした ({}): {err}", path.display()))
+	let file = File::open(path).map_err(|err| format!("ファイルを開けませんでした（{}）: {err}", path.display()))?;
+	Decoder::new(BufReader::new(file))
+		.map_err(|err| format!("音声ファイルを読み込めませんでした（{}）: {err}", path.display()))
 }
 
 #[cfg(test)]

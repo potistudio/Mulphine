@@ -21,7 +21,7 @@ use crate::domain::{ArtworkAsset, ArtworkId, Track, TrackId, now_epoch_secs, san
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "ogg", "m4a", "aac", "aiff", "aif"];
 
 /// Title used when a file has neither a title tag nor a usable file name.
-pub const UNKNOWN_TITLE: &str = "不明なトラック";
+pub const UNKNOWN_TITLE: &str = "不明な曲";
 /// Artist used when a file has no artist tag.
 pub const UNKNOWN_ARTIST: &str = "不明なアーティスト";
 /// Album used when a file has no album tag.
@@ -461,10 +461,56 @@ pub(crate) mod tests {
 	}
 
 	#[test]
+	fn transparent_pixels_fall_back_to_the_default_accent() {
+		let clear = DynamicImage::ImageRgba8(ImageBuffer::from_pixel(48, 48, Rgba([230, 20, 60, 0])));
+		assert_eq!(dominant_accent_rgb(&clear), FALLBACK_ACCENT_RGB);
+		// A colored image with one transparent pixel still contributes the visible pixels.
+		let mut mixed = ImageBuffer::from_pixel(48, 48, Rgba([230, 20, 60, 255]));
+		mixed.put_pixel(0, 0, Rgba([0, 255, 0, 0]));
+		let [r, g, b] = dominant_accent_rgb(&DynamicImage::ImageRgba8(mixed));
+		assert!(r > 180 && g < 80 && b < 90, "accent was {:?}", [r, g, b]);
+	}
+
+	#[test]
+	fn front_cover_is_preferred_over_other_pictures() {
+		use lofty::tag::TagType;
+
+		let back = Picture::new_unchecked(PictureType::CoverBack, None, None, vec![2, 2]);
+		let front = Picture::new_unchecked(PictureType::CoverFront, None, None, vec![1, 1]);
+		let mut tag = Tag::new(TagType::Ape);
+		tag.push_picture(back.clone());
+		tag.push_picture(front);
+		assert_eq!(select_picture(&[&tag]).map(Picture::data), Some(&[1, 1][..]));
+
+		// Without a front cover, the first picture of any type is used.
+		let mut only_back = Tag::new(TagType::Ape);
+		only_back.push_picture(back);
+		assert_eq!(select_picture(&[&only_back]).map(Picture::data), Some(&[2, 2][..]));
+		assert!(select_picture(&[]).is_none());
+	}
+
+	#[test]
+	fn tall_artwork_is_scaled_to_fit_the_size_limit() {
+		let image = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(100, 800, Rgb([10, 120, 220])));
+		let (_, asset) = process_artwork(&png_bytes(image)).unwrap();
+		let encoded = asset
+			.data_uri
+			.strip_prefix("data:image/jpeg;base64,")
+			.expect("JPEG data URI");
+		let decoded = image::load_from_memory(&BASE64.decode(encoded).unwrap()).unwrap();
+		assert_eq!(decoded.dimensions(), (50, ARTWORK_MAX_EDGE));
+	}
+
+	#[test]
 	fn oversized_artwork_is_rejected_before_decoding() {
 		let wide = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(ARTWORK_DECODE_MAX_EDGE + 1, 1, Rgb([1, 2, 3])));
 		assert!(matches!(
 			process_artwork(&png_bytes(wide)),
+			Err(MetadataError::Image(_))
+		));
+		let tall = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(1, ARTWORK_DECODE_MAX_EDGE + 1, Rgb([1, 2, 3])));
+		assert!(matches!(
+			process_artwork(&png_bytes(tall)),
 			Err(MetadataError::Image(_))
 		));
 	}

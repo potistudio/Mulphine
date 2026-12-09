@@ -570,7 +570,7 @@ impl Ctx {
 	pub fn play_next(self, track_id: TrackId) {
 		self.update(|s| s.play_next(track_id));
 		self.sync_position();
-		self.toast(ToastKind::Success, "次に再生します");
+		self.toast(ToastKind::Success, "「次に再生」に追加しました");
 	}
 
 	pub fn add_to_queue(self, track_id: TrackId) {
@@ -652,17 +652,17 @@ impl Ctx {
 			return;
 		};
 		if found == 0 {
-			self.toast(ToastKind::Info, "追加できるオーディオファイルが見つかりませんでした");
+			self.toast(ToastKind::Info, "対応しているオーディオファイルが見つかりませんでした");
 			return;
 		}
 		let report = self.update(|s| s.import_tracks(imported));
 		let added = report.added.len();
 		let mut details = Vec::new();
 		if report.duplicates > 0 {
-			details.push(format!("登録済み {} 曲", report.duplicates));
+			details.push(format!("登録済み{}曲", report.duplicates));
 		}
 		if failed > 0 {
-			details.push(format!("読み込み失敗 {failed} 曲"));
+			details.push(format!("読み込み失敗{failed}曲"));
 		}
 		let details = if details.is_empty() {
 			String::new()
@@ -672,7 +672,7 @@ impl Ctx {
 		let (kind, headline) = match (added, failed) {
 			(0, 0) => (ToastKind::Info, "新しい曲はありませんでした".to_owned()),
 			(0, _) => (ToastKind::Error, "曲を追加できませんでした".to_owned()),
-			(n, _) => (ToastKind::Success, format!("{n} 曲をライブラリに追加しました")),
+			(n, _) => (ToastKind::Success, format!("{n}曲をライブラリに追加しました")),
 		};
 		self.toast(kind, format!("{headline}{details}"));
 	}

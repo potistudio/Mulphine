@@ -41,7 +41,9 @@ pub fn ModalHost() -> Element {
 							PlaylistForm { editing: Some(id), with_track: None }
 						},
 						Modal::DeletePlaylist(id) => rsx! {
-							DeletePlaylist { id }
+							// The key remounts the dialog when the target changes, so the cached name always
+							// belongs to the playlist being deleted, while a closing dialog keeps its text.
+							DeletePlaylist { key: "{id.0}", id }
 						},
 						Modal::AddToPlaylist(track_id) => rsx! {
 							AddToPlaylist { track_id }
@@ -50,7 +52,8 @@ pub fn ModalHost() -> Element {
 							AddSongs { id }
 						},
 						Modal::RemoveTrack(track_id) => rsx! {
-							RemoveTrack { track_id }
+							// See `DeletePlaylist`: the key keeps the cached title in step with the target.
+							RemoveTrack { key: "{track_id.0}", track_id }
 						},
 					}
 				}
@@ -177,7 +180,8 @@ fn PlaylistForm(editing: Option<PlaylistId>, with_track: Option<TrackId>) -> Ele
 #[component]
 fn DeletePlaylist(id: PlaylistId) -> Element {
 	let ctx = use_ctx();
-	// Captured once, so the text stays intact while the dialog fades out after the deletion.
+	// Captured once per target id (the host keys the dialog by it), so the text stays intact while
+	// the dialog fades out after the deletion.
 	let name = use_hook(|| {
 		ctx.state
 			.peek()
@@ -226,7 +230,8 @@ fn DeletePlaylist(id: PlaylistId) -> Element {
 #[component]
 fn RemoveTrack(track_id: TrackId) -> Element {
 	let ctx = use_ctx();
-	// Captured once, so the text stays intact while the dialog fades out after the removal.
+	// Captured once per target id (the host keys the dialog by it), so the text stays intact while
+	// the dialog fades out after the removal.
 	let title = use_hook(|| {
 		ctx.state
 			.peek()
@@ -238,7 +243,7 @@ fn RemoveTrack(track_id: TrackId) -> Element {
 	rsx! {
 		div { class: "modal-header",
 			div { class: "modal-icon danger", {icons::trash()} }
-			h2 { class: "modal-title", id: MODAL_TITLE_ID, "ライブラリから削除しますか？" }
+			h2 { class: "modal-title", id: MODAL_TITLE_ID, "この曲をライブラリから削除しますか？" }
 		}
 		div { class: "modal-body",
 			p { class: "modal-text",
@@ -413,16 +418,18 @@ fn AddSongs(id: PlaylistId) -> Element {
 				member: playlist.track_ids.contains(&t.id),
 			})
 			.collect();
-		Some((playlist.name.clone(), rows))
+		Some((playlist.name.clone(), rows, state.tracks.is_empty()))
 	});
 	let listing = listing.read();
-	let Some((name, rows)) = listing.as_ref() else {
+	let Some((name, rows, library_empty)) = listing.as_ref() else {
 		return rsx! {
 			div { class: "modal-body",
 				p { class: "modal-text", "このプレイリストは見つかりません" }
 			}
 		};
 	};
+	let library_empty = *library_empty;
+	let search_empty = normalize_query(&query.read()).is_empty();
 
 	let chosen = selected.read();
 	let count = chosen.len();
@@ -486,7 +493,11 @@ fn AddSongs(id: PlaylistId) -> Element {
 			"aria-multiselectable": "true",
 			"aria-label": "ライブラリの曲",
 			if row_states.is_empty() {
-				p { class: "modal-hint", "一致する曲はありません" }
+				if library_empty && search_empty {
+					p { class: "modal-hint", "ライブラリに曲がありません" }
+				} else {
+					p { class: "modal-hint", "一致する曲はありません" }
+				}
 			}
 			for (song , is_selected) in row_states {
 				SongChoiceRow { key: "{song.id.0}", song, is_selected, selected }

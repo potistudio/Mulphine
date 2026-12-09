@@ -114,7 +114,7 @@ pub fn QueueDrawer() -> Element {
 	rsx! {
 		aside {
 			class: if open { "queue-drawer glass open" } else { "queue-drawer glass" },
-			"aria-label": "キュー",
+			"aria-label": "再生キュー",
 			"aria-hidden": !open,
 			// `inert` is not a boolean attribute for the renderer, so it is removed (None) instead of
 			// being set to "false", which would still make the drawer inert.
@@ -181,7 +181,7 @@ fn QueueContents(on_close: EventHandler<MouseEvent>) -> Element {
 			button {
 				class: "icon-button small",
 				title: "閉じる",
-				"aria-label": "キューを閉じる",
+				"aria-label": "再生キューを閉じる",
 				onclick: move |event| on_close.call(event),
 				{icons::close()}
 			}
@@ -203,7 +203,7 @@ fn QueueContents(on_close: EventHandler<MouseEvent>) -> Element {
 					button {
 						class: "text-button clear-queue",
 						onclick: move |_| ctx.update(|s| s.clear_queue()),
-						"キューをクリア"
+						"再生キューをクリア"
 					}
 				}
 				if !listing.manual.is_empty() {
@@ -241,7 +241,7 @@ fn QueueContents(on_close: EventHandler<MouseEvent>) -> Element {
 				if !has_queue {
 					div { class: "drawer-empty",
 						{icons::queue()}
-						p { "キューに曲はありません" }
+						p { "再生キューに曲はありません" }
 					}
 				}
 			} else if !listing.history.is_empty() {
@@ -374,8 +374,8 @@ fn QueueItem(
 					}
 					button {
 						class: "row-action",
-						title: "キューから削除",
-						"aria-label": "キューから削除",
+						title: "再生キューから削除",
+						"aria-label": "再生キューから削除",
 						onclick: move |_| {
 							match section {
 								Section::Manual => ctx.update(|s| s.remove_up_next(index)),

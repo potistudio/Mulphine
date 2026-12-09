@@ -137,8 +137,8 @@ pub fn PlayerBar() -> Element {
 	});
 	let queue_open = (ctx.queue_open)();
 	let queue_label = match queued() {
-		0 => "キューを表示".to_owned(),
-		count => format!("キューを表示（{count}曲）"),
+		0 => "再生キューを表示".to_owned(),
+		count => format!("再生キューを表示（{count}曲）"),
 	};
 	let info = info();
 	let duration = info.as_ref().map_or(0.0, |i| i.duration_secs);
@@ -156,8 +156,8 @@ pub fn PlayerBar() -> Element {
 			div { class: "pb-left",
 				button {
 					class: "pb-artwork",
-					title: "再生中の曲を表示",
-					"aria-label": "再生中の曲を表示",
+					title: "再生中プレーヤー",
+					"aria-label": "再生中プレーヤーを開く",
 					disabled: !has_track,
 					onclick: open_now_playing,
 					Artwork { artwork_id, class: "small" }
@@ -167,7 +167,7 @@ pub fn PlayerBar() -> Element {
 						button {
 							class: "pb-title ellipsis",
 							title: "{info.title}",
-							"aria-label": "「{info.title}」をフルスクリーンで表示",
+							"aria-label": "「{info.title}」を再生中プレーヤーで開く",
 							onclick: open_now_playing,
 							"{info.title}"
 						}
@@ -185,15 +185,15 @@ pub fn PlayerBar() -> Element {
 			div { class: "pb-right",
 				button {
 					class: "icon-button",
-					title: "フルスクリーンプレーヤー",
-					"aria-label": "フルスクリーンプレーヤーを開く",
+					title: "再生中プレーヤー",
+					"aria-label": "再生中プレーヤーを開く",
 					disabled: !has_track,
 					onclick: open_now_playing,
 					{icons::expand()}
 				}
 				button {
 					class: if queue_open { "icon-button with-badge active" } else { "icon-button with-badge" },
-					title: "次に再生",
+					title: "再生キュー",
 					"aria-label": queue_label,
 					"aria-pressed": queue_open,
 					onclick: move |_| ctx.toggle_queue(),

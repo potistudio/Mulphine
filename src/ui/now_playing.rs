@@ -35,14 +35,14 @@ pub fn NowPlaying() -> Element {
 			class,
 			role: "dialog",
 			"aria-modal": "true",
-			"aria-label": "再生中",
+			"aria-label": "再生中プレーヤー",
 			"aria-hidden": !open,
 			inert: if open { None } else { Some("") },
 			div { class: "np-ambient" }
 			button {
 				class: "icon-button np-close",
 				title: "閉じる",
-				"aria-label": "フルスクリーンプレーヤーを閉じる",
+				"aria-label": "再生中プレーヤーを閉じる",
 				onclick: move |_| {
 					let mut open = ctx.now_playing_open;
 					open.set(false);
@@ -51,8 +51,8 @@ pub fn NowPlaying() -> Element {
 			}
 			button {
 				class: if queue_open { "icon-button np-queue active" } else { "icon-button np-queue" },
-				title: "次に再生",
-				"aria-label": "キューを表示",
+				title: "再生キュー",
+				"aria-label": "再生キューを表示",
 				"aria-pressed": queue_open,
 				onclick: move |_| ctx.toggle_queue(),
 				{icons::queue()}

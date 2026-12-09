@@ -235,7 +235,7 @@ fn load_json<T: DeserializeOwned + Default>(path: &Path) -> LoadOutcome<T> {
 			LoadOutcome {
 				value: T::default(),
 				warning: Some(format!(
-					"{} が壊れているため初期状態で起動します: {err}{backup_note}",
+					"{} が破損しているため、初期状態で起動します: {err}{backup_note}",
 					path.display()
 				)),
 			}
@@ -263,7 +263,7 @@ pub fn load_state_from(path: &Path) -> LoadOutcome<PersistedState> {
 		return LoadOutcome {
 			value: PersistedState::default(),
 			warning: Some(format!(
-				"{} は新しいバージョンの Mulphine で保存されたため、初期状態で起動します{backup_note}",
+				"{} は新しいバージョンの Mulphine で保存されたため、初期状態で起動します。{backup_note}",
 				path.display()
 			)),
 		};
@@ -556,6 +556,33 @@ mod tests {
 		assert_eq!(prune_unused_artworks(&mut artworks, &state.tracks), 1);
 		assert_eq!(artworks.len(), 1);
 		assert!(artworks.contains_key(&ArtworkId("art".to_owned())));
+	}
+
+	#[test]
+	fn pruning_handles_empty_and_fully_used_maps() {
+		let dir = tempfile::tempdir().unwrap();
+		let state = sample_state(dir.path());
+		let asset = ArtworkAsset {
+			data_uri: String::new(),
+			accent_rgb: [1, 2, 3],
+		};
+
+		let mut empty = HashMap::new();
+		assert_eq!(prune_unused_artworks(&mut empty, &state.tracks), 0);
+		assert!(empty.is_empty());
+
+		let mut used = HashMap::from([(ArtworkId("art".to_owned()), asset)]);
+		assert_eq!(
+			prune_unused_artworks(&mut used, &state.tracks),
+			0,
+			"every entry is used"
+		);
+		assert_eq!(used.len(), 1);
+
+		// Without a single track there is nothing that keeps an entry alive.
+		let mut unused = used.clone();
+		assert_eq!(prune_unused_artworks(&mut unused, std::iter::empty()), 1);
+		assert!(unused.is_empty());
 	}
 
 	#[test]

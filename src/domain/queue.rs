@@ -690,6 +690,68 @@ mod tests {
 	}
 
 	#[test]
+	fn shuffle_with_repeat_all_restarts_the_context_in_random_order() {
+		let t = ids(5);
+		let mut q = PlaybackQueue {
+			shuffled: true,
+			repeat: RepeatMode::All,
+			..Default::default()
+		};
+		q.play_from_list(&t, 0);
+		while !q.upcoming.is_empty() {
+			assert!(q.next(true).is_some());
+		}
+
+		let first = q.next(true).expect("repeat all starts the context over");
+		assert!(t.contains(&first));
+		assert_eq!(q.current, Some(first));
+		// The rest of the context is queued behind the new first track, in shuffled order.
+		let mut expected = t.clone();
+		expected.remove(expected.iter().position(|&id| id == first).unwrap());
+		assert_eq!(q.upcoming.len(), t.len() - 1);
+		assert_eq!(as_set(&q.upcoming), as_set(&expected));
+		// Restoring the order later still yields the context order without the new first track.
+		assert_eq!(q.original_upcoming, expected);
+		assert!(!q.upcoming.contains(&first));
+	}
+
+	#[test]
+	fn unshuffle_restores_duplicate_tracks_with_their_multiplicity() {
+		let t = ids(2);
+		let (a, b) = (t[0], t[1]);
+		let mut q = PlaybackQueue::default();
+		q.play_from_list(&[a, a, a, b], 0);
+		assert_eq!(q.upcoming, vec![a, a, b]);
+
+		assert!(q.toggle_shuffle());
+		let played = q.next(false).expect("a shuffled track is queued");
+		assert!(!q.toggle_shuffle());
+
+		// Only the played occurrence is dropped: the duplicates of `a` survive the restore.
+		let mut expected = vec![a, a, b];
+		expected.remove(expected.iter().position(|&id| id == played).unwrap());
+		assert_eq!(q.upcoming, expected);
+		assert_eq!(q.original_upcoming, expected);
+		assert_eq!(q.current, Some(played));
+	}
+
+	#[test]
+	fn previous_with_non_finite_positions_does_not_panic() {
+		let t = ids(2);
+		let mut q = PlaybackQueue::default();
+		q.play_from_list(&t, 0);
+		// NaN is not greater than three seconds, so the idle queue restarts the current track.
+		assert_eq!(q.previous_or_restart(f64::NAN), PreviousAction::RestartCurrent);
+
+		q.next(false);
+		assert_eq!(q.previous_or_restart(f64::NAN), PreviousAction::PlayTrack(t[0]));
+		assert_eq!(q.current, Some(t[0]));
+		assert_eq!(q.previous_or_restart(f64::INFINITY), PreviousAction::RestartCurrent);
+		assert_eq!(q.previous_or_restart(f64::NEG_INFINITY), PreviousAction::RestartCurrent);
+		assert_eq!(q.current, Some(t[0]));
+	}
+
+	#[test]
 	fn history_is_capped() {
 		let t = ids(HISTORY_CAP + 10);
 		let mut q = PlaybackQueue::default();

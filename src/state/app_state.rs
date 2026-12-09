@@ -914,6 +914,49 @@ mod tests {
 	}
 
 	#[test]
+	fn seek_sanitizes_negative_and_huge_positions() {
+		let (mut state, backend, ids) = setup(1);
+		state.tracks.get_mut(&ids[0]).unwrap().duration_secs = 100.0;
+		state.queue.current = Some(ids[0]);
+
+		// A negative position loads the restored track paused at its start.
+		state.seek(-10.0);
+		assert_eq!(backend.take().len(), 1);
+		assert_eq!(state.position_secs, 0.0);
+		assert!(!state.is_playing);
+
+		// Huge values clamp to the known duration instead of overflowing a `Duration`.
+		state.seek(1e300);
+		assert_eq!(backend.take(), vec![AudioCommand::Seek(Duration::from_secs(100))]);
+		assert_eq!(state.position_secs, 100.0);
+
+		state.seek(f64::NAN);
+		assert_eq!(backend.take(), vec![AudioCommand::Seek(Duration::ZERO)]);
+		assert_eq!(state.position_secs, 0.0);
+	}
+
+	#[test]
+	fn play_tracks_ignores_unknown_ids() {
+		let (mut state, backend, ids) = setup(2);
+		let unknown = TrackId::random();
+
+		// An unknown track cannot be the starting point, so nothing changes.
+		state.play_tracks(&[unknown, ids[0], ids[1]], 0);
+		assert_eq!(state.queue.current, None);
+		assert!(!state.is_playing);
+		assert!(backend.take().is_empty());
+
+		// Known ids mixed with unknown ones make up the context, in order.
+		state.play_tracks(&[unknown, ids[0], unknown, ids[1]], 1);
+		assert_eq!(state.queue.current, Some(ids[0]));
+		assert_eq!(state.queue.context, ids.clone());
+		assert_eq!(state.queue.upcoming, vec![ids[1]]);
+		assert_eq!(state.queue.original_upcoming, vec![ids[1]]);
+		assert!(state.is_playing);
+		assert!(backend.take().iter().any(loaded(ids[0])));
+	}
+
+	#[test]
 	fn load_failures_skip_ahead_and_stop_at_the_cap() {
 		let (mut state, backend, ids) = setup(3);
 		state.play_tracks(&ids, 0);
