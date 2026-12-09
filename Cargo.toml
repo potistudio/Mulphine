@@ -18,6 +18,23 @@ codegen-units = 1
 lto = true
 strip = true
 
+[package.metadata.deb]
+maintainer = "potistudio <potistudio@proton.me>"
+copyright = "2026 potistudio"
+section = "sound"
+priority = "optional"
+# Resolved from the binary's shared libraries by dpkg-shlibdeps (WebKitGTK, GTK, libxdo, ALSA, ...).
+depends = "$auto"
+extended-description = """\
+Mulphine is a simple and beautiful music player for local audio files. \
+It manages the library, playlists, and the playback queue in a single window."""
+assets = [
+  # cargo-deb maps target/release/ to the actual target directory, including --target builds.
+  ["target/release/mulphine", "usr/bin/", "755"],
+  ["packaging/linux/mulphine.desktop", "usr/share/applications/", "644"],
+  ["README.md", "usr/share/doc/mulphine/README.md", "644"],
+]
+
 [dev-dependencies]
 tempfile = "3"
 

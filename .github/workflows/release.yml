@@ -73,7 +73,8 @@ jobs:
             libgtk-3-dev \
             libxdo-dev \
             libayatana-appindicator3-dev \
-            libasound2-dev
+            libasound2-dev \
+            dpkg-dev
 
       - name: Install Rust toolchain
         shell: bash
@@ -102,7 +103,6 @@ jobs:
 
       - name: Package
         if: runner.os != 'macOS'
-        id: package
         shell: bash
         run: |
           name="mulphine-${GITHUB_REF_NAME}-${{ matrix.target }}"
@@ -112,18 +112,33 @@ jobs:
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "../target/${{ matrix.target }}/release/mulphine.exe" "${name}/"
             7z a -tzip "${name}.zip" "${name}" >/dev/null
-            echo "asset=dist/${name}.zip" >> "$GITHUB_OUTPUT"
           else
             cp "../target/${{ matrix.target }}/release/mulphine" "${name}/"
             tar -czf "${name}.tar.gz" "${name}"
-            echo "asset=dist/${name}.tar.gz" >> "$GITHUB_OUTPUT"
           fi
+
+      # Logged so the runtime dependencies listed in the README can be checked against the build.
+      - name: Show shared library dependencies
+        if: runner.os == 'Linux'
+        run: readelf -d target/${{ matrix.target }}/release/mulphine | grep NEEDED
+
+      - name: Package .deb
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo install cargo-deb --version 3.8.0 --locked
+          # The release profile already strips the binary.
+          cargo deb --no-build --no-strip --target ${{ matrix.target }} \
+            --output "dist/mulphine-${GITHUB_REF_NAME}-${{ matrix.target }}.deb"
 
       - uses: actions/upload-artifact@v7
         if: runner.os != 'macOS'
         with:
           name: release-${{ matrix.target }}
-          path: ${{ steps.package.outputs.asset }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/*.deb
           if-no-files-found: error
 
   bundle-macos:

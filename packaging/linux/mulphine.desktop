@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Mulphine
+GenericName=Music Player
+GenericName[ja]=音楽プレーヤー
+Comment=A beautiful and smart music player
+Comment[ja]=シンプルで美しい音楽プレーヤー
+Exec=mulphine
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;audio;player;playlist;
+Keywords[ja]=音楽;オーディオ;プレーヤー;プレイリスト;
+StartupWMClass=mulphine
