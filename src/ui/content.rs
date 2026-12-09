@@ -9,7 +9,10 @@ use super::icons;
 use super::widgets::{
 	Artwork, PlaylistSlot, RowLead, TrackListHeader, TrackRow, album_key, artist_key, summary_line, use_drag_state,
 };
-use crate::domain::{AlbumSummary, ArtistSummary, ArtworkId, PlaylistId, SortField, SortOrder, Track, TrackId};
+use crate::domain::{
+	AlbumSummary, ArtistSummary, ArtworkId, PlaylistId, SortField, SortOrder, Track, TrackId, contains_ignore_case,
+	normalize_query,
+};
 
 /// Sort options of the song list, in display order.
 const SORT_OPTIONS: [(SortField, &str); 5] = [
@@ -24,7 +27,7 @@ const SORT_OPTIONS: [(SortField, &str); 5] = [
 const SEARCH_ALBUM_LIMIT: usize = 12;
 
 /// The scrollable content area. Changing page remounts it, which replays the enter transition
-/// and resets the scroll position.
+/// and resets the scroll position, unless the page was reached through a back link.
 #[component]
 pub fn Content() -> Element {
 	let ctx = use_ctx();
@@ -37,8 +40,21 @@ pub fn Content() -> Element {
 		"search".to_owned()
 	};
 
+	let restore_key = view_key.clone();
+
 	rsx! {
-		div { key: "{view_key}", class: "content scroll",
+		div {
+			key: "{view_key}",
+			class: "content scroll",
+			"data-view": "{view_key}",
+			onmounted: move |_| {
+				if ctx.take_restore_scroll() {
+					// JSON string literals are valid JavaScript string literals.
+					if let Ok(view) = serde_json::to_string(&restore_key) {
+						document::eval(&format!("window.mulphineRestoreScroll({view})"));
+					}
+				}
+			},
 			div { class: "view",
 				if !query.is_empty() {
 					SearchResults { query }
@@ -108,7 +124,7 @@ fn BackLink(label: String, to: Route) -> Element {
 	rsx! {
 		button {
 			class: "back-link",
-			onclick: move |_| ctx.navigate(to.clone()),
+			onclick: move |_| ctx.navigate_back(to.clone()),
 			{icons::chevron_left()}
 			span { "{label}" }
 		}
@@ -517,28 +533,33 @@ fn PlaylistDetail(id: PlaylistId) -> Element {
 	let ids: Vec<TrackId> = tracks.iter().map(|t| t.id).collect();
 	let shared_ids = Rc::new(ids.clone());
 	let len = tracks.len();
-	let drop_target = drag.target();
+	let dnd_active = drag.active();
+	let edit_label = format!("プレイリスト「{name}」を編集");
 
 	rsx! {
 		section { class: "detail-hero",
 			PlaylistMosaic { artworks }
 			div { class: "hero-info",
 				span { class: "eyebrow", "プレイリスト" }
-				h1 {
-					class: "hero-title editable",
-					title: "クリックして編集",
-					onclick: move |_| ctx.open_modal(Modal::EditPlaylist(id)),
-					"{name}"
+				h1 { class: "hero-title",
+					button {
+						class: "hero-edit editable",
+						title: "クリックして編集",
+						"aria-label": edit_label,
+						onclick: move |_| ctx.open_modal(Modal::EditPlaylist(id)),
+						"{name}"
+					}
 				}
 				if description.is_empty() {
-					p {
+					button {
 						class: "hero-description placeholder",
 						onclick: move |_| ctx.open_modal(Modal::EditPlaylist(id)),
 						"説明を追加"
 					}
 				} else {
-					p {
+					button {
 						class: "hero-description",
+						title: "クリックして説明を編集",
 						onclick: move |_| ctx.open_modal(Modal::EditPlaylist(id)),
 						"{description}"
 					}
@@ -582,7 +603,10 @@ fn PlaylistDetail(id: PlaylistId) -> Element {
 				}
 			}
 		} else {
-			div { class: "track-table", role: "table",
+			div {
+				class: if dnd_active { "track-table dnd-active" } else { "track-table" },
+				role: "table",
+				"aria-label": "{name}の曲",
 				TrackListHeader { reorderable: true }
 				for (index , track) in tracks.into_iter().enumerate() {
 					TrackRow {
@@ -596,7 +620,8 @@ fn PlaylistDetail(id: PlaylistId) -> Element {
 							len,
 							drag,
 						},
-						drop_target: drop_target == Some(index),
+						drop_edge: drag.edge(index),
+						dragging: drag.is_dragging(index),
 						on_play: {
 							let ids = Rc::clone(&shared_ids);
 							move |_| ctx.play_list(&ids, index)
@@ -615,17 +640,18 @@ fn SearchResults(query: String) -> Element {
 	let ctx = use_ctx();
 	let (tracks, albums) = {
 		let state = ctx.state.read();
+		// Lowercased once for the whole library instead of once per track.
+		let needle = normalize_query(&query);
 		let tracks: Vec<Track> = state
 			.sorted_library()
 			.into_iter()
-			.filter(|t| t.matches_query(&query))
+			.filter(|t| t.matches_query_lower(&needle))
 			.cloned()
 			.collect();
-		let needle = query.to_lowercase();
 		let albums: Vec<AlbumSummary> = state
 			.albums()
 			.into_iter()
-			.filter(|a| a.title.to_lowercase().contains(&needle) || a.artist.to_lowercase().contains(&needle))
+			.filter(|a| contains_ignore_case(&a.title, &needle) || contains_ignore_case(&a.artist, &needle))
 			.take(SEARCH_ALBUM_LIMIT)
 			.collect();
 		(tracks, albums)

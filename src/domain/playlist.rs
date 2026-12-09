@@ -1,5 +1,6 @@
 //! User playlists and the store that owns them.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -89,7 +90,7 @@ impl PlaylistStore {
 	/// Duplicate track entries inside a playlist are collapsed to keep the uniqueness invariant.
 	pub fn from_playlists(mut playlists: Vec<Playlist>) -> Self {
 		for playlist in &mut playlists {
-			let mut seen = std::collections::HashSet::new();
+			let mut seen = HashSet::new();
 			playlist.track_ids.retain(|id| seen.insert(*id));
 		}
 		Self { playlists }
@@ -99,6 +100,7 @@ impl PlaylistStore {
 	pub fn create(&mut self, name: &str, description: &str) -> Result<&Playlist, PlaylistError> {
 		let name = normalize_name(name)?;
 		let now = now_epoch_secs();
+		let index = self.playlists.len();
 		self.playlists.push(Playlist {
 			id: PlaylistId::random(),
 			name,
@@ -107,7 +109,7 @@ impl PlaylistStore {
 			created_at: now,
 			updated_at: now,
 		});
-		Ok(self.playlists.last().expect("a playlist was just pushed"))
+		Ok(&self.playlists[index])
 	}
 
 	/// Returns the playlist with the given id.
@@ -166,9 +168,11 @@ impl PlaylistStore {
 	/// Appends tracks in order, skipping those already present. Returns how many were added.
 	pub fn add_tracks(&mut self, id: PlaylistId, track_ids: &[TrackId]) -> Result<usize, PlaylistError> {
 		let playlist = self.require_mut(id)?;
+		let mut present: HashSet<TrackId> = HashSet::with_capacity(playlist.track_ids.len() + track_ids.len());
+		present.extend(playlist.track_ids.iter().copied());
 		let mut added = 0;
 		for &track_id in track_ids {
-			if !playlist.track_ids.contains(&track_id) {
+			if present.insert(track_id) {
 				playlist.track_ids.push(track_id);
 				added += 1;
 			}
@@ -189,6 +193,20 @@ impl PlaylistStore {
 		let removed = playlist.track_ids.remove(index);
 		playlist.touch();
 		Ok(removed)
+	}
+
+	/// Removes the first occurrence of `track_id`. Returns `false` when the track was not present.
+	///
+	/// Unlike [`PlaylistStore::remove_track_at`], this stays correct when the playlist changed
+	/// after the caller captured a position (e.g. while a context menu was open).
+	pub fn remove_track(&mut self, id: PlaylistId, track_id: TrackId) -> Result<bool, PlaylistError> {
+		let playlist = self.require_mut(id)?;
+		let Some(pos) = playlist.track_ids.iter().position(|&t| t == track_id) else {
+			return Ok(false);
+		};
+		playlist.track_ids.remove(pos);
+		playlist.touch();
+		Ok(true)
 	}
 
 	/// Removes a track from every playlist (used when it leaves the library).
@@ -286,6 +304,20 @@ mod tests {
 		assert!(store.contains_track(id, b));
 		assert!(!store.contains_track(PlaylistId::random(), b));
 		assert!(store.add_track(PlaylistId::random(), a).is_err());
+	}
+
+	#[test]
+	fn remove_track_by_id_ignores_stale_positions() {
+		let (mut store, id) = store_with_playlist();
+		let (a, b, c) = (TrackId::random(), TrackId::random(), TrackId::random());
+		store.add_tracks(id, &[a, b, c]).unwrap();
+		// The playlist was reordered after a menu captured `b` at index 1.
+		store.reorder_track(id, 2, 0).unwrap();
+		assert_eq!(store.remove_track(id, b), Ok(true));
+		assert_eq!(store.get(id).unwrap().track_ids, vec![c, a]);
+		assert_eq!(store.remove_track(id, b), Ok(false));
+		let missing = PlaylistId::random();
+		assert_eq!(store.remove_track(missing, a), Err(PlaylistError::NotFound(missing)));
 	}
 
 	#[test]

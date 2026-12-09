@@ -8,14 +8,14 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageFormat};
+use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Limits};
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::picture::{Picture, PictureType};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey, Tag};
 use walkdir::WalkDir;
 
-use crate::domain::{ArtworkAsset, ArtworkId, Track, TrackId, now_epoch_secs};
+use crate::domain::{ArtworkAsset, ArtworkId, Track, TrackId, now_epoch_secs, sanitize_duration_secs};
 
 /// File extensions (lowercase, without the dot) that can be imported.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "ogg", "m4a", "aac", "aiff", "aif"];
@@ -32,6 +32,11 @@ pub const FALLBACK_ACCENT_RGB: [u8; 3] = [250, 45, 72];
 
 /// Longest edge, in pixels, of artwork stored in the library.
 pub const ARTWORK_MAX_EDGE: u32 = 400;
+
+/// Largest width or height of an embedded picture that is decoded at all.
+pub const ARTWORK_DECODE_MAX_EDGE: u32 = 8192;
+/// Most memory the image decoder may allocate for one embedded picture.
+pub const ARTWORK_DECODE_MAX_ALLOC: u64 = 64 * 1024 * 1024;
 
 /// Errors raised while reading a file's metadata or artwork.
 #[derive(Debug)]
@@ -181,7 +186,7 @@ pub fn read_track_metadata(path: &Path) -> Result<(Track, Option<(ArtworkId, Art
 		album_artist,
 		track_number,
 		disc_number,
-		duration_secs: if duration_secs.is_finite() { duration_secs } else { 0.0 },
+		duration_secs: sanitize_duration_secs(duration_secs),
 		artwork_id: artwork.as_ref().map(|(id, _)| id.clone()),
 		added_at: now_epoch_secs(),
 	};
@@ -198,13 +203,24 @@ pub fn fnv1a_hex(data: &[u8]) -> String {
 	format!("{hash:016x}")
 }
 
+/// Decodes an embedded picture, refusing images larger than [`ARTWORK_DECODE_MAX_EDGE`] or
+/// needing more than [`ARTWORK_DECODE_MAX_ALLOC`] bytes, so a hostile tag cannot exhaust memory.
+pub fn decode_artwork(data: &[u8]) -> Result<DynamicImage, MetadataError> {
+	let mut limits = Limits::default();
+	limits.max_image_width = Some(ARTWORK_DECODE_MAX_EDGE);
+	limits.max_image_height = Some(ARTWORK_DECODE_MAX_EDGE);
+	limits.max_alloc = Some(ARTWORK_DECODE_MAX_ALLOC);
+	let mut reader = ImageReader::new(Cursor::new(data)).with_guessed_format()?;
+	reader.limits(limits);
+	Ok(reader.decode()?)
+}
+
 /// Decodes an embedded picture and turns it into a library artwork asset.
 ///
 /// The image is shrunk (keeping its aspect ratio) to fit [`ARTWORK_MAX_EDGE`], re-encoded as
 /// JPEG (PNG when it has an alpha channel), and keyed by the FNV-1a hash of the original bytes.
 pub fn process_artwork(data: &[u8]) -> Result<(ArtworkId, ArtworkAsset), MetadataError> {
-	let image = image::load_from_memory(data)?;
-	let resized = resize_artwork(&image);
+	let resized = resize_artwork(decode_artwork(data)?);
 	let accent_rgb = dominant_accent_rgb(&resized);
 
 	let mut encoded = Cursor::new(Vec::new());
@@ -212,7 +228,7 @@ pub fn process_artwork(data: &[u8]) -> Result<(ArtworkId, ArtworkAsset), Metadat
 		resized.write_to(&mut encoded, ImageFormat::Png)?;
 		"image/png"
 	} else {
-		let rgb = DynamicImage::ImageRgb8(resized.to_rgb8());
+		let rgb = DynamicImage::ImageRgb8(resized.into_rgb8());
 		image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 88).encode_image(&rgb)?;
 		"image/jpeg"
 	};
@@ -220,11 +236,11 @@ pub fn process_artwork(data: &[u8]) -> Result<(ArtworkId, ArtworkAsset), Metadat
 	Ok((ArtworkId(fnv1a_hex(data)), ArtworkAsset { data_uri, accent_rgb }))
 }
 
-/// Shrinks an image to fit within [`ARTWORK_MAX_EDGE`] on both sides. Smaller images are kept as-is.
-pub fn resize_artwork(image: &DynamicImage) -> DynamicImage {
+/// Shrinks an image to fit within [`ARTWORK_MAX_EDGE`] on both sides. Smaller images are returned unchanged.
+pub fn resize_artwork(image: DynamicImage) -> DynamicImage {
 	let (width, height) = image.dimensions();
 	if width <= ARTWORK_MAX_EDGE && height <= ARTWORK_MAX_EDGE {
-		image.clone()
+		image
 	} else {
 		image.resize(ARTWORK_MAX_EDGE, ARTWORK_MAX_EDGE, FilterType::Triangle)
 	}
@@ -442,5 +458,14 @@ pub(crate) mod tests {
 	#[test]
 	fn broken_artwork_is_an_error() {
 		assert!(matches!(process_artwork(b"not an image"), Err(MetadataError::Image(_))));
+	}
+
+	#[test]
+	fn oversized_artwork_is_rejected_before_decoding() {
+		let wide = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(ARTWORK_DECODE_MAX_EDGE + 1, 1, Rgb([1, 2, 3])));
+		assert!(matches!(
+			process_artwork(&png_bytes(wide)),
+			Err(MetadataError::Image(_))
+		));
 	}
 }

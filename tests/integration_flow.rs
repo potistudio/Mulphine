@@ -205,6 +205,16 @@ fn sorted_titles(state: &mut AppState, field: SortField, order: SortOrder) -> Ve
 		.collect()
 }
 
+/// Paths of the files in `dir` whose name satisfies `predicate`.
+fn files_with(dir: &Path, predicate: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+	fs::read_dir(dir)
+		.unwrap()
+		.filter_map(|entry| entry.ok())
+		.filter(|entry| predicate(&entry.file_name().to_string_lossy()))
+		.map(|entry| entry.path())
+		.collect()
+}
+
 /// Asserts that two durations match within one frame of the 8 kHz test files.
 fn approx(actual: f64, expected: f64) {
 	assert!(
@@ -476,11 +486,11 @@ fn groups_albums_and_artists_and_sorts_every_field() {
 		sorted_titles(&mut state, SortField::Album, SortOrder::Asc),
 		["Apple", "Cherry", "Zephyr", "Awakening", "Ember"]
 	);
-	// The album field orders by album title and then by disc/track number, so descending reverses
-	// the track order inside each album as well.
+	// Descending album order only reverses the albums: tracks inside each album keep their natural
+	// disc and track number order, like an album played front to back.
 	assert_eq!(
 		sorted_titles(&mut state, SortField::Album, SortOrder::Desc),
-		["Ember", "Awakening", "Zephyr", "Cherry", "Apple"]
+		["Ember", "Zephyr", "Awakening", "Apple", "Cherry"]
 	);
 	assert_eq!(
 		sorted_titles(&mut state, SortField::Duration, SortOrder::Asc),
@@ -897,11 +907,7 @@ fn persistence_round_trip_reconciles_deleted_files_and_recovers_from_corruption(
 	save_artworks_to(&paths.artwork_file, &state.artworks).unwrap();
 	assert!(paths.state_file.exists());
 	assert!(paths.artwork_file.exists());
-	let leftovers = fs::read_dir(paths.state_file.parent().unwrap())
-		.unwrap()
-		.filter_map(|entry| entry.ok())
-		.filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
-		.count();
+	let leftovers = files_with(paths.state_file.parent().unwrap(), |name| name.ends_with(".tmp")).len();
 	assert_eq!(leftovers, 0, "atomic writes leave no temporary file behind");
 
 	let loaded = load_state_from(&paths.state_file);
@@ -950,17 +956,19 @@ fn persistence_round_trip_reconciles_deleted_files_and_recovers_from_corruption(
 	let outcome = load_state_from(&corrupt_state);
 	assert_eq!(outcome.value, PersistedState::default());
 	assert!(outcome.warning.is_some());
-	assert_eq!(
-		fs::read(corrupt_state.with_file_name("corrupt-library.json.corrupt")).unwrap(),
-		b"{ this is not json"
-	);
+	let backups = files_with(dir.path(), |name| name.starts_with("corrupt-library.json.corrupt-"));
+	assert_eq!(backups.len(), 1, "the corrupt file is backed up with a timestamp");
+	assert_eq!(fs::read(&backups[0]).unwrap(), b"{ this is not json");
 
 	let corrupt_artworks = dir.path().join("corrupt-artwork.json");
 	fs::write(&corrupt_artworks, b"[1, 2").unwrap();
 	let outcome = load_artworks_from(&corrupt_artworks);
 	assert!(outcome.value.is_empty());
 	assert!(outcome.warning.is_some());
-	assert!(corrupt_artworks.with_file_name("corrupt-artwork.json.corrupt").exists());
+	assert_eq!(
+		files_with(dir.path(), |name| name.starts_with("corrupt-artwork.json.corrupt-")).len(),
+		1
+	);
 
 	// Missing files are not treated as corruption.
 	let missing = load_state_from(&dir.path().join("absent.json"));

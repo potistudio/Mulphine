@@ -2,19 +2,22 @@
 //!
 //! State and artwork are stored in two files so that frequent state saves (volume, queue, ...)
 //! do not rewrite the comparatively large artwork data. Every write is atomic: data goes to a
-//! sibling `.tmp` file which then replaces the destination.
+//! uniquely named sibling `.tmp` file which then replaces the destination.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use directories::ProjectDirs;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-	ArtworkAsset, ArtworkId, PlaybackQueue, Playlist, SortField, SortOrder, ThemeMode, Track, TrackId,
+	ArtworkAsset, ArtworkId, PlaybackQueue, Playlist, SortField, SortOrder, ThemeMode, Track, TrackId, now_epoch_secs,
+	sanitize_duration_secs,
 };
 
 /// Version of the [`PersistedState`] layout written by this build.
@@ -24,6 +27,16 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const STATE_FILE_NAME: &str = "library.json";
 /// File name of the artwork cache.
 pub const ARTWORK_FILE_NAME: &str = "artwork.json";
+/// File name of the crash log written by the desktop entry point.
+pub const CRASH_LOG_FILE_NAME: &str = "crash.log";
+
+/// How many times a failed rename of a temporary file is retried (Windows only).
+const RENAME_RETRIES: u32 = 2;
+/// Pause between rename retries. Virus scanners and indexers briefly lock fresh files on Windows.
+const RENAME_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+/// Sequence number that keeps temporary file names unique within the process.
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Everything that survives a restart, except artwork.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -95,6 +108,20 @@ impl StoragePaths {
 	pub fn default_location() -> Option<Self> {
 		ProjectDirs::from("com", "potistudio", "Mulphine").map(|dirs| Self::in_dir(dirs.data_local_dir()))
 	}
+
+	/// Location of the crash log, e.g. `%LOCALAPPDATA%\potistudio\Mulphine\crash.log` on Windows.
+	///
+	/// On Windows the data directory ends in a `data` folder; the log is placed next to it.
+	pub fn default_crash_log() -> Option<PathBuf> {
+		let dirs = ProjectDirs::from("com", "potistudio", "Mulphine")?;
+		let data = dirs.data_local_dir();
+		let base = if data.ends_with("data") {
+			data.parent().unwrap_or(data)
+		} else {
+			data
+		};
+		Some(base.join(CRASH_LOG_FILE_NAME))
+	}
 }
 
 /// Writes `bytes` to `path` atomically, creating parent directories as needed.
@@ -106,7 +133,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 		.file_name()
 		.ok_or_else(|| io::Error::other("path has no file name"))?
 		.to_os_string();
-	tmp_name.push(".tmp");
+	let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+	tmp_name.push(format!(".{}.{sequence}.tmp", std::process::id()));
 	let tmp_path = path.with_file_name(tmp_name);
 
 	let result = (|| {
@@ -115,13 +143,63 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 		file.flush()?;
 		file.sync_all()?;
 		drop(file);
-		fs::rename(&tmp_path, path)
+		rename_with_retry(&tmp_path, path)
 	})();
 	if result.is_err() {
 		// Best effort: do not leave a partial temp file behind.
 		let _ = fs::remove_file(&tmp_path);
 	}
 	result
+}
+
+/// Renames `from` to `to`, retrying briefly on Windows where another process may hold the file.
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+	let mut attempt = 0;
+	loop {
+		match fs::rename(from, to) {
+			Ok(()) => return Ok(()),
+			Err(_) if cfg!(windows) && attempt < RENAME_RETRIES => {
+				attempt += 1;
+				std::thread::sleep(RENAME_RETRY_DELAY);
+			}
+			Err(err) => return Err(err),
+		}
+	}
+}
+
+/// Copies `path` to a sibling backup named `<name>.<label>-<epoch>` (plus `-<n>` on collision).
+///
+/// Existing backups are never overwritten. Returns the backup path on success.
+fn backup_file(path: &Path, label: &str) -> Option<PathBuf> {
+	let name = path.file_name()?.to_string_lossy().into_owned();
+	let stamp = now_epoch_secs();
+	let backup = (0..1000).map(|n| {
+		let suffix = if n == 0 { String::new() } else { format!("-{n}") };
+		path.with_file_name(format!("{name}.{label}-{stamp}{suffix}"))
+	});
+	for candidate in backup {
+		// `create_new` makes the collision check and the creation one atomic step.
+		let mut file = match File::create_new(&candidate) {
+			Ok(file) => file,
+			Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+			Err(_) => return None,
+		};
+		let copied = fs::read(path).and_then(|bytes| file.write_all(&bytes));
+		drop(file);
+		if copied.is_ok() {
+			return Some(candidate);
+		}
+		let _ = fs::remove_file(&candidate);
+		return None;
+	}
+	None
+}
+
+/// Describes where a backup went, for a warning message.
+fn backup_note(backup: Option<PathBuf>) -> String {
+	backup.map_or_else(String::new, |backup| {
+		format!("（元のファイルは {} に退避しました）", backup.display())
+	})
 }
 
 fn save_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
@@ -131,8 +209,9 @@ fn save_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 
 /// Reads JSON, falling back to `T::default()` when the file is missing or unusable.
 ///
-/// A file that exists but cannot be parsed is copied to `<name>.corrupt` before the default is
-/// returned, so that the next save does not destroy the only copy of the user's data.
+/// A file that exists but cannot be parsed is copied to `<name>.corrupt-<epoch>` before the
+/// default is returned, so that the next save does not destroy the only copy of the user's data.
+/// Earlier backups are never overwritten.
 fn load_json<T: DeserializeOwned + Default>(path: &Path) -> LoadOutcome<T> {
 	let bytes = match fs::read(path) {
 		Ok(bytes) => bytes,
@@ -152,13 +231,7 @@ fn load_json<T: DeserializeOwned + Default>(path: &Path) -> LoadOutcome<T> {
 	match serde_json::from_slice(&bytes) {
 		Ok(value) => LoadOutcome { value, warning: None },
 		Err(err) => {
-			let mut backup_name = path.file_name().unwrap_or_default().to_os_string();
-			backup_name.push(".corrupt");
-			let backup = path.with_file_name(backup_name);
-			let backup_note = match fs::copy(path, &backup) {
-				Ok(_) => format!("（元のファイルは {} に退避しました）", backup.display()),
-				Err(_) => String::new(),
-			};
+			let backup_note = backup_note(backup_file(path, "corrupt"));
 			LoadOutcome {
 				value: T::default(),
 				warning: Some(format!(
@@ -179,11 +252,44 @@ pub fn save_state_to(path: &Path, state: &PersistedState) -> io::Result<()> {
 ///
 /// References to unknown tracks are pruned. Use [`reconcile_missing_tracks`] to also drop tracks
 /// whose audio files were deleted.
+///
+/// A file written by a newer version of Mulphine (a higher [`SCHEMA_VERSION`]) is backed up and
+/// the default state is returned, because this build cannot know what the newer fields mean.
 pub fn load_state_from(path: &Path) -> LoadOutcome<PersistedState> {
 	let mut outcome: LoadOutcome<PersistedState> = load_json(path);
+	let version = outcome.value.schema_version;
+	if version > SCHEMA_VERSION {
+		let backup_note = backup_note(backup_file(path, &format!("schema-v{version}")));
+		return LoadOutcome {
+			value: PersistedState::default(),
+			warning: Some(format!(
+				"{} は新しいバージョンの Mulphine で保存されたため、初期状態で起動します{backup_note}",
+				path.display()
+			)),
+		};
+	}
 	outcome.value.volume = sanitize_volume(outcome.value.volume);
+	for track in &mut outcome.value.tracks {
+		track.duration_secs = sanitize_duration_secs(track.duration_secs);
+	}
 	outcome.value.prune_dangling_references();
 	outcome
+}
+
+/// Reads only the saved color scheme, without building the library. Used before the window opens.
+///
+/// Returns `None` when the file is missing, unreadable, or written by a newer schema.
+pub fn load_theme_from(path: &Path) -> Option<ThemeMode> {
+	#[derive(Deserialize)]
+	struct ThemeOnly {
+		#[serde(default)]
+		schema_version: u32,
+		#[serde(default)]
+		theme: ThemeMode,
+	}
+	let bytes = fs::read(path).ok()?;
+	let parsed: ThemeOnly = serde_json::from_slice(&bytes).ok()?;
+	(parsed.schema_version <= SCHEMA_VERSION).then_some(parsed.theme)
 }
 
 /// Saves the artwork cache to `path` atomically, with keys in sorted order.
@@ -216,10 +322,15 @@ pub fn reconcile_missing_tracks(state: &mut PersistedState) -> Vec<TrackId> {
 	removed
 }
 
-/// Drops artwork that no track refers to.
-pub fn prune_unused_artworks(artworks: &mut HashMap<ArtworkId, ArtworkAsset>, tracks: &[Track]) {
-	let used: HashSet<&ArtworkId> = tracks.iter().filter_map(|t| t.artwork_id.as_ref()).collect();
+/// Drops artwork that no track refers to. Returns how many entries were removed.
+pub fn prune_unused_artworks<'a, I>(artworks: &mut HashMap<ArtworkId, ArtworkAsset>, tracks: I) -> usize
+where
+	I: IntoIterator<Item = &'a Track>,
+{
+	let used: HashSet<&ArtworkId> = tracks.into_iter().filter_map(|t| t.artwork_id.as_ref()).collect();
+	let before = artworks.len();
 	artworks.retain(|id, _| used.contains(id));
+	before - artworks.len()
 }
 
 /// Clamps a stored volume to `0.0..=1.0`, replacing non-finite values with full volume.
@@ -236,6 +347,28 @@ mod tests {
 	use super::*;
 	use crate::domain::track::tests::track;
 	use crate::domain::{PlaylistStore, RepeatMode};
+
+	/// Number of leftover temporary files in `dir`.
+	fn temp_files(dir: &Path) -> usize {
+		fs::read_dir(dir)
+			.unwrap()
+			.filter_map(Result::ok)
+			.filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+			.count()
+	}
+
+	/// Backups of `name` inside `dir` whose suffix starts with `label`.
+	fn backups(dir: &Path, name: &str, label: &str) -> Vec<PathBuf> {
+		let prefix = format!("{name}.{label}-");
+		let mut found: Vec<PathBuf> = fs::read_dir(dir)
+			.unwrap()
+			.filter_map(Result::ok)
+			.filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+			.map(|entry| entry.path())
+			.collect();
+		found.sort();
+		found
+	}
 
 	fn sample_state(dir: &Path) -> PersistedState {
 		let mut a = track("A", "Artist", "Album");
@@ -274,7 +407,7 @@ mod tests {
 		let state = sample_state(dir.path());
 
 		save_state_to(&paths.state_file, &state).unwrap();
-		assert!(!paths.state_file.with_file_name("library.json.tmp").exists());
+		assert_eq!(temp_files(paths.state_file.parent().unwrap()), 0);
 		let loaded = load_state_from(&paths.state_file);
 		assert_eq!(loaded.warning, None);
 		assert_eq!(loaded.value, state);
@@ -323,10 +456,16 @@ mod tests {
 		let loaded = load_state_from(&path);
 		assert_eq!(loaded.value, PersistedState::default());
 		assert!(loaded.warning.is_some());
-		assert_eq!(
-			fs::read(dir.path().join("library.json.corrupt")).unwrap(),
-			b"{ this is not json"
-		);
+		let first = backups(dir.path(), STATE_FILE_NAME, "corrupt");
+		assert_eq!(first.len(), 1);
+		assert_eq!(fs::read(&first[0]).unwrap(), b"{ this is not json");
+
+		// A second corruption gets its own backup instead of overwriting the first one.
+		fs::write(&path, b"still broken").unwrap();
+		assert!(load_state_from(&path).warning.is_some());
+		let both = backups(dir.path(), STATE_FILE_NAME, "corrupt");
+		assert_eq!(both.len(), 2);
+		assert_eq!(fs::read(&first[0]).unwrap(), b"{ this is not json");
 
 		let art_path = dir.path().join(ARTWORK_FILE_NAME);
 		fs::write(&art_path, b"[1, 2").unwrap();
@@ -345,6 +484,45 @@ mod tests {
 		assert_eq!(loaded.value.theme, ThemeMode::Dark);
 		assert_eq!(loaded.value.volume, 1.0);
 		assert!(loaded.value.tracks.is_empty());
+	}
+
+	#[test]
+	fn newer_schema_is_backed_up_and_ignored() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join(STATE_FILE_NAME);
+		let newer = format!(r#"{{ "schema_version": {}, "theme": "Dark" }}"#, SCHEMA_VERSION + 1);
+		fs::write(&path, &newer).unwrap();
+		let loaded = load_state_from(&path);
+		assert_eq!(loaded.value, PersistedState::default());
+		assert!(loaded.warning.unwrap().contains("新しいバージョン"));
+		let saved = backups(dir.path(), STATE_FILE_NAME, &format!("schema-v{}", SCHEMA_VERSION + 1));
+		assert_eq!(saved.len(), 1);
+		assert_eq!(fs::read_to_string(&saved[0]).unwrap(), newer);
+		assert_eq!(load_theme_from(&path), None);
+	}
+
+	#[test]
+	fn theme_is_read_without_the_library() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join(STATE_FILE_NAME);
+		assert_eq!(load_theme_from(&path), None);
+		save_state_to(&path, &sample_state(dir.path())).unwrap();
+		assert_eq!(load_theme_from(&path), Some(ThemeMode::Dark));
+		fs::write(&path, b"{ broken").unwrap();
+		assert_eq!(load_theme_from(&path), None);
+	}
+
+	#[test]
+	fn stored_durations_are_sanitized() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join(STATE_FILE_NAME);
+		let mut state = sample_state(dir.path());
+		state.tracks[0].duration_secs = -5.0;
+		state.tracks[1].duration_secs = 1e9;
+		save_state_to(&path, &state).unwrap();
+		let loaded = load_state_from(&path).value;
+		assert_eq!(loaded.tracks[0].duration_secs, 0.0);
+		assert_eq!(loaded.tracks[1].duration_secs, crate::domain::MAX_DURATION_SECS);
 	}
 
 	#[test]
@@ -375,7 +553,7 @@ mod tests {
 			(ArtworkId("art".to_owned()), asset.clone()),
 			(ArtworkId("orphan".to_owned()), asset),
 		]);
-		prune_unused_artworks(&mut artworks, &state.tracks);
+		assert_eq!(prune_unused_artworks(&mut artworks, &state.tracks), 1);
 		assert_eq!(artworks.len(), 1);
 		assert!(artworks.contains_key(&ArtworkId("art".to_owned())));
 	}
@@ -385,6 +563,10 @@ mod tests {
 		if let Some(paths) = StoragePaths::default_location() {
 			assert!(paths.state_file.ends_with(STATE_FILE_NAME));
 			assert!(paths.state_file.to_string_lossy().contains("Mulphine"));
+		}
+		if let Some(log) = StoragePaths::default_crash_log() {
+			assert!(log.ends_with(CRASH_LOG_FILE_NAME));
+			assert!(log.to_string_lossy().contains("Mulphine"));
 		}
 	}
 }

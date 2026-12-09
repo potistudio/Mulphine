@@ -4,10 +4,21 @@
 
 /* ----- Design tokens ----- */
 
+/* Registered so that the artwork tint cross-fades between tracks instead of jumping. */
+@property --ambient-color {
+	syntax: "<color>";
+	inherits: true;
+	initial-value: rgb(250, 45, 72);
+}
+
 .app {
-	--accent: #fa2d48;
-	--accent-hover: #e8213d;
-	--accent-soft: rgba(250, 45, 72, 0.12);
+	/* `--accent-fill` carries white text (>= 4.5:1); `--accent-text` is for text and icons on
+	   neutral surfaces. `--accent` is kept as an alias of the text variant. */
+	--accent-fill: #d60017;
+	--accent-fill-hover: #bd0014;
+	--accent-text: #d60017;
+	--accent: var(--accent-text);
+	--accent-soft: rgba(214, 0, 23, 0.1);
 	--on-accent: #ffffff;
 
 	--bg: #ffffff;
@@ -18,8 +29,8 @@
 	--glass-highlight: rgba(255, 255, 255, 0.7);
 
 	--text: #1d1d1f;
-	--text-secondary: rgba(60, 60, 67, 0.64);
-	--text-tertiary: rgba(60, 60, 67, 0.38);
+	--text-secondary: rgba(60, 60, 67, 0.74);
+	--text-tertiary: rgba(60, 60, 67, 0.6);
 	--separator: rgba(60, 60, 67, 0.12);
 	--fill: rgba(120, 120, 128, 0.12);
 	--fill-strong: rgba(120, 120, 128, 0.2);
@@ -29,7 +40,7 @@
 	--placeholder-to: #d5d5dc;
 	--placeholder-icon: rgba(60, 60, 67, 0.3);
 
-	--range-track: rgba(60, 60, 67, 0.18);
+	--range-track: rgba(60, 60, 67, 0.28);
 	--range-fill: rgba(29, 29, 31, 0.72);
 	--scrim: rgba(0, 0, 0, 0.28);
 
@@ -58,9 +69,10 @@
 }
 
 .app[data-theme="dark"] {
-	--accent: #fa586a;
-	--accent-hover: #ff6b7c;
-	--accent-soft: rgba(250, 88, 106, 0.16);
+	--accent-fill: #dc1b38;
+	--accent-fill-hover: #e8304b;
+	--accent-text: #ff6476;
+	--accent-soft: rgba(255, 100, 118, 0.16);
 
 	--bg: #1c1c1e;
 	--bg-elevated: #2c2c2e;
@@ -71,7 +83,7 @@
 
 	--text: #f5f5f7;
 	--text-secondary: rgba(235, 235, 245, 0.62);
-	--text-tertiary: rgba(235, 235, 245, 0.34);
+	--text-tertiary: rgba(235, 235, 245, 0.54);
 	--separator: rgba(84, 84, 88, 0.55);
 	--fill: rgba(118, 118, 128, 0.24);
 	--fill-strong: rgba(118, 118, 128, 0.36);
@@ -81,7 +93,7 @@
 	--placeholder-to: #2a2a2c;
 	--placeholder-icon: rgba(235, 235, 245, 0.3);
 
-	--range-track: rgba(235, 235, 245, 0.2);
+	--range-track: rgba(235, 235, 245, 0.28);
 	--range-fill: rgba(245, 245, 247, 0.86);
 	--scrim: rgba(0, 0, 0, 0.45);
 
@@ -134,7 +146,7 @@ body {
 	user-select: none;
 	-webkit-user-select: none;
 	overflow: hidden;
-	transition: var(--theme-transition);
+	transition: var(--theme-transition), --ambient-color 700ms var(--ease);
 }
 
 button {
@@ -171,7 +183,7 @@ p {
 }
 
 :focus-visible {
-	outline: 2px solid var(--accent);
+	outline: 2px solid var(--accent-text);
 	outline-offset: 2px;
 	border-radius: var(--radius-sm);
 }
@@ -202,7 +214,7 @@ p {
 }
 
 .link:hover {
-	color: var(--accent);
+	color: var(--accent-text);
 	text-decoration: underline;
 	text-underline-offset: 2px;
 }
@@ -213,6 +225,39 @@ p {
 	-webkit-backdrop-filter: blur(28px) saturate(180%);
 	border: 1px solid var(--glass-border);
 	box-shadow: var(--shadow-md), inset 0 1px 0 var(--glass-highlight);
+	transition: var(--theme-transition);
+}
+
+/* Text that sets its own color follows the theme switch at the same pace as the surfaces. */
+.page-title,
+.page-subtitle,
+.section-title,
+.sort-label,
+.eyebrow,
+.hero-title,
+.hero-meta,
+.hero-description,
+.card-title,
+.card-subtitle,
+.nav-title,
+.drawer-section-title,
+.queue-title,
+.queue-subtitle,
+.pb-subtitle,
+.np-title,
+.np-subtitle,
+.modal-title,
+.modal-subtitle,
+.modal-text,
+.modal-hint,
+.pick-sub,
+.pick-meta,
+.toast-message,
+.scrubber .time,
+.cell.artist,
+.cell.album,
+.cell.duration {
+	transition: color 280ms var(--ease);
 }
 
 /* ----- Scrollbars ----- */
@@ -274,18 +319,18 @@ p {
 }
 
 .button.primary {
-	background: var(--accent);
+	background: var(--accent-fill);
 	color: var(--on-accent);
 	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 
 .button.primary:hover:not(:disabled) {
-	background: var(--accent-hover);
+	background: var(--accent-fill-hover);
 }
 
 .button.secondary {
 	background: var(--fill);
-	color: var(--accent);
+	color: var(--accent-text);
 }
 
 .button.secondary:hover:not(:disabled) {
@@ -349,7 +394,7 @@ p {
 }
 
 .icon-button.active {
-	color: var(--accent);
+	color: var(--accent-text);
 }
 
 .icon-button.small {
@@ -379,25 +424,27 @@ p {
 
 .badge {
 	position: absolute;
-	top: 1px;
-	right: 0;
+	top: -3px;
+	right: -4px;
 	min-width: 16px;
 	height: 16px;
 	padding: 0 4px;
+	pointer-events: none;
 	border-radius: 999px;
-	background: var(--accent);
+	background: var(--accent-fill);
 	color: var(--on-accent);
 	font-size: 10px;
 	font-weight: 700;
 	line-height: 16px;
 	text-align: center;
 	font-variant-numeric: tabular-nums;
-	box-shadow: 0 0 0 2px var(--bg-elevated);
+	/* A translucent ring that reads as a cut-out of the glass bar behind it. */
+	box-shadow: 0 0 0 2px var(--glass-bg), 0 1px 3px rgba(0, 0, 0, 0.18);
 	animation: pop-in 320ms var(--spring);
 }
 
 .text-button {
-	color: var(--accent);
+	color: var(--accent-text);
 	font-weight: 600;
 	font-size: 12px;
 	padding: 4px 8px;
@@ -571,7 +618,7 @@ p {
 	width: 30px;
 	height: 30px;
 	border-radius: 8px;
-	background: linear-gradient(145deg, #ff5e73, var(--accent) 55%, #d41b3c);
+	background: linear-gradient(145deg, #ff5e73, var(--accent-fill) 55%, #d41b3c);
 	color: #ffffff;
 	box-shadow: 0 4px 12px rgba(250, 45, 72, 0.32);
 }
@@ -641,14 +688,14 @@ p {
 
 .nav-item.active {
 	background: var(--accent-soft);
-	color: var(--accent);
+	color: var(--accent-text);
 	font-weight: 600;
 }
 
 .nav-icon {
 	display: grid;
 	place-items: center;
-	color: var(--accent);
+	color: var(--accent-text);
 }
 
 .nav-icon .icon {
@@ -677,7 +724,7 @@ p {
 
 .nav-item.active .nav-badge {
 	background: var(--accent-soft);
-	color: var(--accent);
+	color: var(--accent-text);
 }
 
 .nav-item-actions {
@@ -721,7 +768,7 @@ p {
 
 .nav-empty:hover {
 	background: var(--row-active);
-	color: var(--accent);
+	color: var(--accent-text);
 }
 
 .nav-empty .icon {
@@ -761,7 +808,7 @@ p {
 .import-button .icon {
 	width: 18px;
 	height: 18px;
-	color: var(--accent);
+	color: var(--accent-text);
 }
 
 .import-button:hover:not(:disabled) {
@@ -791,7 +838,7 @@ p {
 	height: 14px;
 	border-radius: 50%;
 	border: 2px solid var(--fill-strong);
-	border-top-color: var(--accent);
+	border-top-color: var(--accent-fill);
 	animation: spin 800ms linear infinite;
 	flex: none;
 }
@@ -868,7 +915,7 @@ p {
 	margin: -6px 0 14px -6px;
 	padding: 4px 8px 4px 4px;
 	border-radius: 8px;
-	color: var(--accent);
+	color: var(--accent-text);
 	font-weight: 500;
 	transition: background-color 160ms var(--ease);
 }
@@ -923,7 +970,7 @@ p {
 }
 
 .sort-pill.active {
-	background: var(--accent);
+	background: var(--accent-fill);
 	color: var(--on-accent);
 	font-weight: 600;
 }
@@ -1000,7 +1047,7 @@ p {
 	gap: 2px;
 	width: 14px;
 	height: 13px;
-	color: var(--accent);
+	color: var(--accent-text);
 }
 
 .eq span {
@@ -1029,7 +1076,9 @@ p {
 }
 
 .eq.paused span {
-	animation-play-state: paused;
+	animation: none;
+	transform: scaleY(0.25);
+	transition: transform 240ms var(--ease);
 }
 
 /* ----- Track table ----- */
@@ -1041,7 +1090,8 @@ p {
 }
 
 .track-row {
-	--columns: 44px minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) 60px;
+	--actions: 32px;
+	--columns: 44px minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) var(--actions) 60px;
 	position: relative;
 	display: grid;
 	grid-template-columns: var(--columns);
@@ -1051,15 +1101,17 @@ p {
 	padding: 0 10px;
 	border-radius: 8px;
 	cursor: default;
-	transition: background-color 140ms var(--ease), box-shadow 200ms var(--ease);
+	transition: background-color 140ms var(--ease), color 280ms var(--ease), border-color 280ms var(--ease),
+		box-shadow 200ms var(--ease), opacity 160ms var(--ease);
 }
 
 .track-row.no-album {
-	--columns: 44px minmax(0, 2fr) minmax(0, 1fr) 60px;
+	--columns: 44px minmax(0, 2fr) minmax(0, 1fr) var(--actions) 60px;
 }
 
 .track-row.reorderable {
-	--columns: 16px 44px minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) 60px;
+	--actions: 88px;
+	--columns: 16px 44px minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) var(--actions) 60px;
 }
 
 .track-row:not(.header):nth-child(even) {
@@ -1081,7 +1133,7 @@ p {
 }
 
 .track-row.header .cell.actions {
-	display: none;
+	visibility: hidden;
 }
 
 .track-row.header .duration .icon {
@@ -1090,8 +1142,25 @@ p {
 	margin-left: auto;
 }
 
-.track-row.drop-target {
-	box-shadow: inset 0 2px 0 var(--accent);
+.track-row.drop-before,
+.queue-item.drop-before {
+	box-shadow: inset 0 2px 0 var(--accent-text);
+}
+
+.track-row.drop-after,
+.queue-item.drop-after {
+	box-shadow: inset 0 -2px 0 var(--accent-text);
+}
+
+.track-row.dragging,
+.queue-item.dragging {
+	opacity: 0.4;
+}
+
+/* While a row is dragged, only the rows themselves receive drag events, so moving over a cell
+   does not flicker the drop indicator. */
+.dnd-active [data-dnd="true"] * {
+	pointer-events: none;
 }
 
 .track-row.reorderable[draggable="true"] {
@@ -1171,12 +1240,15 @@ p {
 	color: #ffffff;
 }
 
-.track-row:hover .lead-play {
+.track-row:hover .lead-play,
+.track-row:focus-within .lead-play {
 	opacity: 1;
 }
 
 .track-row:hover .lead-now,
+.track-row:focus-within .lead-now,
 .track-row:hover .track-number,
+.track-row:focus-within .track-number,
 .track-row.current .track-number {
 	opacity: 0;
 }
@@ -1187,7 +1259,7 @@ p {
 }
 
 .track-row.current .cell.title {
-	color: var(--accent);
+	color: var(--accent-text);
 	font-weight: 600;
 }
 
@@ -1197,6 +1269,14 @@ p {
 	font-size: 13px;
 }
 
+.cell.artist .link,
+.cell.album .link {
+	display: inline-block;
+	max-width: 100%;
+	text-align: left;
+	vertical-align: middle;
+}
+
 .cell.duration {
 	color: var(--text-secondary);
 	font-size: 12px;
@@ -1204,29 +1284,19 @@ p {
 	font-variant-numeric: tabular-nums;
 }
 
+/* Apple Music keeps rows calm: a single "…" button (plus compact reorder arrows in playlists)
+   appears in its own column, so it never covers the artist or album. */
 .cell.actions {
-	position: absolute;
-	top: 50%;
-	right: 70px;
-	z-index: 1;
 	display: flex;
+	justify-content: flex-end;
 	gap: 2px;
-	padding: 3px;
-	border-radius: 9px;
-	background: var(--bg-elevated);
-	box-shadow: var(--shadow-md);
-	border: 1px solid var(--glass-border);
 	opacity: 0;
-	transform: translate(6px, -50%) scale(0.96);
-	pointer-events: none;
-	transition: opacity 160ms var(--ease), transform 260ms var(--spring);
+	transition: opacity 160ms var(--ease);
 }
 
 .track-row:hover .cell.actions,
 .track-row:focus-within .cell.actions {
 	opacity: 1;
-	transform: translate(0, -50%);
-	pointer-events: auto;
 }
 
 .row-action {
@@ -1247,7 +1317,7 @@ p {
 
 .row-action:hover:not(:disabled) {
 	background: var(--fill);
-	color: var(--accent);
+	color: var(--accent-text);
 }
 
 .row-action.danger:hover:not(:disabled) {
@@ -1323,7 +1393,7 @@ p {
 	background: rgba(255, 255, 255, 0.82);
 	backdrop-filter: blur(16px) saturate(180%);
 	-webkit-backdrop-filter: blur(16px) saturate(180%);
-	color: var(--accent);
+	color: var(--accent-text);
 	box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
 	opacity: 0;
 	transform: translateY(6px) scale(0.9);
@@ -1349,6 +1419,15 @@ p {
 
 .cover-play:active {
 	transform: scale(0.94) !important;
+}
+
+.app[data-theme="dark"] .cover-play {
+	background: rgba(36, 36, 38, 0.84);
+	box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4), inset 0 0 0 0.5px rgba(255, 255, 255, 0.12);
+}
+
+.app[data-theme="dark"] .cover-play:hover {
+	background: rgba(48, 48, 52, 0.94);
 }
 
 .card-title {
@@ -1432,7 +1511,7 @@ p {
 
 .artwork-placeholder.playlist {
 	background: linear-gradient(145deg, rgba(250, 45, 72, 0.18), rgba(250, 45, 72, 0.05));
-	color: var(--accent);
+	color: var(--accent-text);
 }
 
 .hero-info {
@@ -1460,20 +1539,27 @@ p {
 	overflow-wrap: anywhere;
 }
 
-.hero-title.editable {
+/* The playlist name and description are buttons, so they can be edited from the keyboard. */
+.hero-edit {
+	display: inline;
+	max-width: 100%;
 	cursor: text;
 	border-radius: 8px;
 	margin-left: -6px;
 	padding: 0 6px;
-	transition: background-color 160ms var(--ease);
+	font: inherit;
+	letter-spacing: inherit;
+	text-align: left;
+	overflow-wrap: anywhere;
+	transition: background-color 160ms var(--ease), color 280ms var(--ease);
 }
 
-.hero-title.editable:hover {
+.hero-edit:hover {
 	background: var(--row-hover);
 }
 
 .hero-artist {
-	color: var(--accent);
+	color: var(--accent-text);
 	font-size: 20px;
 	font-weight: 500;
 	text-align: left;
@@ -1485,6 +1571,12 @@ p {
 	font-size: 13px;
 	cursor: text;
 	white-space: pre-wrap;
+}
+
+button.hero-description {
+	display: block;
+	text-align: left;
+	overflow-wrap: anywhere;
 }
 
 .hero-description.placeholder {
@@ -1585,11 +1677,12 @@ p {
 	padding: 48px 48px 40px;
 	border-radius: 28px;
 	background:
-		radial-gradient(120% 80% at 50% 0%, rgba(var(--ambient-rgb), 0.16), transparent 70%),
+		radial-gradient(120% 80% at 50% 0%, color-mix(in srgb, var(--ambient-color) 16%, transparent), transparent 70%),
 		var(--bg-elevated);
 	border: 1px solid var(--glass-border);
 	box-shadow: var(--shadow-lg);
 	animation: hero-in 640ms var(--spring) both;
+	transition: var(--theme-transition);
 }
 
 .welcome-icon {
@@ -1599,7 +1692,7 @@ p {
 	height: 84px;
 	margin-bottom: 8px;
 	border-radius: 22px;
-	background: linear-gradient(145deg, #ff6d80, var(--accent) 50%, #c81a3a);
+	background: linear-gradient(145deg, #ff6d80, var(--accent-fill) 50%, #c81a3a);
 	color: #ffffff;
 	box-shadow: 0 14px 34px rgba(250, 45, 72, 0.38);
 }
@@ -1645,12 +1738,21 @@ p {
 
 /* ----- Range inputs ----- */
 
+/* The input itself is an invisible 18px hit target; the visible 4px (6px on hover) track is
+   drawn by the runnable track pseudo-element. */
 .range {
+	--track-height: 4px;
 	-webkit-appearance: none;
 	appearance: none;
 	width: 100%;
-	height: 4px;
+	height: 18px;
 	margin: 0;
+	background: transparent;
+	cursor: pointer;
+}
+
+.range::-webkit-slider-runnable-track {
+	height: var(--track-height);
 	border-radius: 999px;
 	background: linear-gradient(
 		to right,
@@ -1659,8 +1761,19 @@ p {
 		var(--range-track) var(--fill, 0%),
 		var(--range-track) 100%
 	);
-	cursor: pointer;
 	transition: height 220ms var(--spring);
+}
+
+.range::-moz-range-track {
+	height: var(--track-height);
+	border-radius: 999px;
+	background: var(--range-track);
+}
+
+.range::-moz-range-progress {
+	height: var(--track-height);
+	border-radius: 999px;
+	background: var(--range-fill);
 }
 
 .range:disabled {
@@ -1677,8 +1790,10 @@ p {
 	background: #ffffff;
 	border: none;
 	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3), 0 0 0 0.5px rgba(0, 0, 0, 0.1);
+	/* Centers the thumb on the track. */
+	margin-top: calc((var(--track-height) - 13px) / 2);
 	transform: scale(0);
-	transition: transform 220ms var(--spring);
+	transition: transform 220ms var(--spring), margin-top 220ms var(--spring);
 }
 
 .range::-moz-range-thumb {
@@ -1698,7 +1813,7 @@ p {
 
 .range:hover:not(:disabled),
 .range:active:not(:disabled) {
-	height: 6px;
+	--track-height: 6px;
 }
 
 .range:focus-visible {
@@ -1730,7 +1845,7 @@ p {
 }
 
 .scrubber.dragging .range {
-	height: 6px;
+	--track-height: 6px;
 }
 
 .scrubber.dragging .time {
@@ -1758,6 +1873,11 @@ p {
 	width: 96px;
 }
 
+/* The volume thumb stays visible so the current level can be read at a glance. */
+.volume .range::-webkit-slider-thumb {
+	transform: scale(1);
+}
+
 /* ----- Player bar ----- */
 
 .player-bar {
@@ -1774,7 +1894,7 @@ p {
 	padding: 0 18px 0 16px;
 	border-radius: var(--radius-xl);
 	background:
-		linear-gradient(90deg, rgba(var(--ambient-rgb), 0.1), transparent 45%),
+		linear-gradient(90deg, color-mix(in srgb, var(--ambient-color) 10%, transparent), transparent 45%),
 		var(--glass-bg);
 	transition: var(--theme-transition);
 	animation: bar-in 600ms var(--spring) both;
@@ -1816,15 +1936,17 @@ p {
 }
 
 .pb-title {
+	max-width: 100%;
 	font-size: 13px;
 	font-weight: 600;
+	text-align: left;
 	cursor: pointer;
 	border-radius: 4px;
 	transition: color 160ms var(--ease);
 }
 
 .pb-title:hover {
-	color: var(--accent);
+	color: var(--accent-text);
 }
 
 .pb-title.idle {
@@ -1894,7 +2016,7 @@ p {
 }
 
 .toggle-button.active {
-	color: var(--accent);
+	color: var(--accent-text);
 }
 
 .toggle-button::after {
@@ -1906,7 +2028,7 @@ p {
 	height: 4px;
 	margin-left: -2px;
 	border-radius: 50%;
-	background: var(--accent);
+	background: var(--accent-fill);
 	opacity: 0;
 	transform: scale(0);
 	transition: opacity 200ms var(--ease), transform 300ms var(--spring);
@@ -1987,7 +2109,7 @@ p {
 .transport.large .play-button {
 	width: 68px;
 	height: 68px;
-	box-shadow: 0 10px 30px rgba(var(--ambient-rgb), 0.4), 0 2px 8px rgba(0, 0, 0, 0.2);
+	box-shadow: 0 10px 30px color-mix(in srgb, var(--ambient-color) 40%, transparent), 0 2px 8px rgba(0, 0, 0, 0.2);
 }
 
 .transport.large .play-button .icon {
@@ -2002,7 +2124,8 @@ p {
 	top: var(--player-gap);
 	right: var(--player-gap);
 	bottom: calc(var(--player-height) + var(--player-gap) * 2);
-	z-index: 35;
+	/* Above the expanded Now Playing view (50) so the queue can be edited from there. */
+	z-index: 55;
 	display: flex;
 	flex-direction: column;
 	width: 340px;
@@ -2056,7 +2179,8 @@ p {
 	gap: 10px;
 	padding: 8px;
 	border-radius: 12px;
-	background: linear-gradient(90deg, rgba(var(--ambient-rgb), 0.18), rgba(var(--ambient-rgb), 0.04));
+	transition: var(--theme-transition);
+	background: linear-gradient(90deg, color-mix(in srgb, var(--ambient-color) 18%, transparent), color-mix(in srgb, var(--ambient-color) 4%, transparent));
 	border: 1px solid var(--glass-border);
 }
 
@@ -2070,14 +2194,52 @@ p {
 }
 
 .queue-item {
+	position: relative;
 	display: flex;
 	align-items: center;
 	gap: 10px;
 	padding: 6px 8px;
 	border-radius: 10px;
 	cursor: pointer;
-	transition: background-color 140ms var(--ease), box-shadow 200ms var(--ease), transform 200ms var(--spring);
-	animation: fade-in 240ms var(--ease);
+	transition: background-color 140ms var(--ease), box-shadow 200ms var(--ease), transform 200ms var(--spring),
+		opacity 160ms var(--ease);
+}
+
+.queue-item.reorderable {
+	padding-left: 2px;
+}
+
+/* The clickable part of an entry; the action buttons sit next to it, not inside it. */
+.queue-item-body {
+	display: flex;
+	flex: 1;
+	align-items: center;
+	gap: 10px;
+	min-width: 0;
+	border-radius: 8px;
+}
+
+.queue-grip {
+	display: grid;
+	place-items: center;
+	flex: none;
+	width: 14px;
+	height: 28px;
+	color: var(--text-tertiary);
+	cursor: grab;
+	opacity: 0;
+	transition: opacity 140ms var(--ease);
+}
+
+.queue-grip .icon {
+	width: 12px;
+	height: 12px;
+}
+
+.queue-item:hover .queue-grip,
+.queue-item:focus-within .queue-grip,
+.queue-item:focus-visible .queue-grip {
+	opacity: 1;
 }
 
 .queue-item:hover {
@@ -2088,13 +2250,6 @@ p {
 	transform: scale(0.99);
 }
 
-.queue-item.drop-target {
-	box-shadow: inset 0 2px 0 var(--accent);
-}
-
-.queue-item.reorderable {
-	cursor: grab;
-}
 
 .queue-meta {
 	flex: 1;
@@ -2181,12 +2336,29 @@ p {
 	position: absolute;
 	inset: -20%;
 	background:
-		radial-gradient(42% 46% at 30% 32%, rgba(var(--ambient-rgb), var(--ambient-strength)), transparent 70%),
-		radial-gradient(38% 42% at 72% 68%, rgba(var(--ambient-rgb), calc(var(--ambient-strength) * 0.75)), transparent 72%),
-		radial-gradient(60% 60% at 50% 50%, rgba(var(--ambient-rgb), 0.12), transparent 80%);
+		radial-gradient(42% 46% at 30% 32%, color-mix(in srgb, var(--ambient-color) calc(var(--ambient-strength) * 100%), transparent), transparent 70%),
+		radial-gradient(38% 42% at 72% 68%, color-mix(in srgb, var(--ambient-color) calc(var(--ambient-strength) * 75%), transparent), transparent 72%),
+		radial-gradient(60% 60% at 50% 50%, color-mix(in srgb, var(--ambient-color) 12%, transparent), transparent 80%);
 	filter: blur(40px) saturate(140%);
 	animation: ambient-drift 18s ease-in-out infinite alternate;
-	transition: background 600ms var(--ease);
+}
+
+/* No GPU work for the drifting glow while the view is hidden. */
+.now-playing:not(.open) .np-ambient {
+	animation-play-state: paused;
+}
+
+.np-queue {
+	position: absolute;
+	top: 18px;
+	right: 22px;
+	z-index: 2;
+	background: var(--fill);
+}
+
+.np-queue.active {
+	background: var(--accent-soft);
+	color: var(--accent-text);
 }
 
 .np-close {
@@ -2231,12 +2403,12 @@ p {
 	width: 320px;
 	height: 320px;
 	border-radius: 18px;
-	box-shadow: 0 30px 80px rgba(var(--ambient-rgb), 0.45), 0 12px 30px rgba(0, 0, 0, 0.25);
+	box-shadow: 0 30px 80px color-mix(in srgb, var(--ambient-color) 45%, transparent), 0 12px 30px rgba(0, 0, 0, 0.25);
 	transition: box-shadow 700ms var(--spring);
 }
 
 .now-playing:not(.playing) .artwork.large {
-	box-shadow: 0 16px 40px rgba(var(--ambient-rgb), 0.25), 0 8px 20px rgba(0, 0, 0, 0.18);
+	box-shadow: 0 16px 40px color-mix(in srgb, var(--ambient-color) 25%, transparent), 0 8px 20px rgba(0, 0, 0, 0.18);
 }
 
 .np-meta {
@@ -2260,6 +2432,11 @@ p {
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
+}
+
+.np-subtitle .link {
+	font-size: inherit;
+	border-radius: 4px;
 }
 
 .np-volume {
@@ -2288,6 +2465,11 @@ p {
 	animation: fade-in 220ms var(--ease);
 }
 
+.modal-backdrop.closing {
+	pointer-events: none;
+	animation: fade-out 200ms var(--ease) forwards;
+}
+
 .modal {
 	display: flex;
 	flex-direction: column;
@@ -2299,6 +2481,11 @@ p {
 	box-shadow: var(--shadow-lg);
 	animation: modal-in 420ms var(--spring);
 	overflow: hidden;
+	transition: var(--theme-transition);
+}
+
+.modal-backdrop.closing .modal {
+	animation: modal-out 200ms var(--ease) forwards;
 }
 
 .modal.wide {
@@ -2325,7 +2512,7 @@ p {
 	height: 40px;
 	border-radius: 12px;
 	background: var(--accent-soft);
-	color: var(--accent);
+	color: var(--accent-text);
 }
 
 .modal-icon.danger {
@@ -2377,6 +2564,7 @@ p {
 	gap: 8px;
 	padding: 14px 22px 18px;
 	border-top: 1px solid var(--separator);
+	transition: var(--theme-transition);
 }
 
 .modal-track {
@@ -2429,7 +2617,7 @@ p {
 }
 
 .text-input:focus {
-	border-color: var(--accent);
+	border-color: var(--accent-fill);
 	box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
@@ -2508,7 +2696,7 @@ p {
 	height: 34px;
 	border-radius: 8px;
 	background: var(--fill);
-	color: var(--accent);
+	color: var(--accent-text);
 	flex: none;
 }
 
@@ -2563,8 +2751,8 @@ p {
 
 .pick-item.selected .pick-check,
 .pick-item.disabled .pick-check {
-	background: var(--accent);
-	border-color: var(--accent);
+	background: var(--accent-fill);
+	border-color: var(--accent-fill);
 	color: #ffffff;
 	transform: scale(1.06);
 }
@@ -2577,10 +2765,19 @@ p {
 	z-index: 60;
 }
 
+.menu-layer.closing {
+	pointer-events: none;
+}
+
+.menu-layer.closing .context-menu {
+	animation: menu-out 180ms var(--ease) forwards;
+}
+
 .context-menu {
 	position: fixed;
-	left: min(var(--menu-x), calc(100vw - 236px));
-	top: min(var(--menu-y), calc(100vh - 290px));
+	left: max(8px, min(var(--menu-x), calc(100vw - 236px)));
+	/* Never below the top edge of the floating player bar. */
+	top: max(8px, min(var(--menu-y), calc(100vh - var(--player-height) - var(--player-gap) * 2 - 290px)));
 	display: flex;
 	flex-direction: column;
 	width: 228px;
@@ -2612,7 +2809,7 @@ p {
 }
 
 .menu-item:hover {
-	background: var(--accent);
+	background: var(--accent-fill);
 	color: var(--on-accent);
 }
 
@@ -2655,6 +2852,12 @@ p {
 	align-items: flex-end;
 	gap: 8px;
 	pointer-events: none;
+	transition: transform 460ms var(--spring);
+}
+
+/* Slides left with the open queue drawer (340px wide) so the two never overlap. */
+.toast-stack.shifted {
+	transform: translateX(calc(-340px - var(--player-gap)));
 }
 
 .toast {
@@ -2667,6 +2870,11 @@ p {
 	border-radius: 14px;
 	pointer-events: auto;
 	animation: toast-in 460ms var(--spring);
+}
+
+.toast.leaving {
+	pointer-events: none;
+	animation: toast-out 200ms var(--ease) forwards;
 }
 
 .toast-icon {
@@ -2690,7 +2898,7 @@ p {
 }
 
 .toast.info .toast-icon {
-	background: var(--accent);
+	background: var(--accent-fill);
 }
 
 .toast.error .toast-icon {
@@ -2803,6 +3011,48 @@ p {
 	}
 }
 
+@keyframes fade-out {
+	from {
+		opacity: 1;
+	}
+	to {
+		opacity: 0;
+	}
+}
+
+@keyframes modal-out {
+	from {
+		opacity: 1;
+		transform: none;
+	}
+	to {
+		opacity: 0;
+		transform: translateY(8px) scale(0.97);
+	}
+}
+
+@keyframes menu-out {
+	from {
+		opacity: 1;
+		transform: none;
+	}
+	to {
+		opacity: 0;
+		transform: scale(0.96);
+	}
+}
+
+@keyframes toast-out {
+	from {
+		opacity: 1;
+		transform: none;
+	}
+	to {
+		opacity: 0;
+		transform: translateX(16px) scale(0.96);
+	}
+}
+
 @keyframes pop-in {
 	from {
 		opacity: 0;
@@ -2875,7 +3125,7 @@ p {
 	}
 
 	.player-bar {
-		grid-template-columns: minmax(150px, 1fr) minmax(260px, 1.5fr) minmax(150px, 0.9fr);
+		grid-template-columns: minmax(150px, 1fr) minmax(260px, 1.5fr) minmax(170px, 0.9fr);
 		gap: 12px;
 	}
 
@@ -2895,19 +3145,26 @@ p {
 
 @media (max-width: 1020px) {
 	.track-row {
-		--columns: 44px minmax(0, 1.6fr) minmax(0, 1fr) 56px;
+		--columns: 44px minmax(0, 1.6fr) minmax(0, 1fr) var(--actions) 56px;
 	}
 
 	.track-row.reorderable {
-		--columns: 16px 44px minmax(0, 1.6fr) minmax(0, 1fr) 56px;
+		--columns: 16px 44px minmax(0, 1.6fr) minmax(0, 1fr) var(--actions) 56px;
 	}
 
 	.track-row .cell.album {
 		display: none;
 	}
 
+	/* A compact volume slider stays usable down to the 920px minimum window width. */
+	.player-bar {
+		grid-template-columns: minmax(130px, 1fr) minmax(240px, 1.5fr) minmax(160px, 0.85fr);
+		gap: 10px;
+		padding: 0 14px 0 12px;
+	}
+
 	.player-bar .volume .range {
-		display: none;
+		width: 68px;
 	}
 }
 

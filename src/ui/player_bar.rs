@@ -2,10 +2,13 @@
 
 use dioxus::prelude::*;
 
-use super::app::use_ctx;
+use super::app::{Route, use_ctx};
 use super::icons;
-use super::widgets::{Artwork, Scrubber, VolumeControl};
+use super::widgets::{Artwork, Scrubber, VolumeControl, album_key, artist_key};
 use crate::domain::{ArtworkId, RepeatMode};
+
+/// Largest queue length the badge spells out.
+const BADGE_MAX: usize = 99;
 
 /// What the bar shows about the current track.
 #[derive(Clone, Debug, PartialEq)]
@@ -15,6 +18,8 @@ pub struct NowPlayingInfo {
 	pub album: String,
 	pub artwork_id: Option<ArtworkId>,
 	pub duration_secs: f64,
+	pub artist_route: Route,
+	pub album_route: Route,
 }
 
 /// Returns the current track's display data, re-rendering only when it changes.
@@ -27,8 +32,19 @@ pub fn use_now_playing() -> Memo<Option<NowPlayingInfo>> {
 			album: track.album.clone(),
 			artwork_id: track.artwork_id.clone(),
 			duration_secs: track.duration_secs,
+			artist_route: Route::ArtistDetail(artist_key(&track.artist)),
+			album_route: Route::AlbumDetail(album_key(&track.album, track.display_album_artist())),
 		})
 	})
+}
+
+/// Text of the queue badge: the count, capped at `99+`.
+pub fn badge_text(count: usize) -> String {
+	if count > BADGE_MAX {
+		format!("{BADGE_MAX}+")
+	} else {
+		count.to_string()
+	}
 }
 
 /// Shuffle, previous, play/pause, next, and repeat buttons.
@@ -99,6 +115,7 @@ pub fn TransportControls(#[props(default)] large: bool) -> Element {
 				class: if repeat == RepeatMode::Off { "toggle-button" } else { "toggle-button active" },
 				title: repeat_label,
 				"aria-label": repeat_label,
+				"aria-pressed": repeat != RepeatMode::Off,
 				onclick: move |_| ctx.cycle_repeat(),
 				if repeat == RepeatMode::One {
 					{icons::repeat_one()}
@@ -119,6 +136,10 @@ pub fn PlayerBar() -> Element {
 		state.queue.up_next.len() + state.queue.upcoming.len()
 	});
 	let queue_open = (ctx.queue_open)();
+	let queue_label = match queued() {
+		0 => "キューを表示".to_owned(),
+		count => format!("キューを表示（{count}曲）"),
+	};
 	let info = info();
 	let duration = info.as_ref().map_or(0.0, |i| i.duration_secs);
 	let artwork_id = info.as_ref().and_then(|i| i.artwork_id.clone());
@@ -143,7 +164,13 @@ pub fn PlayerBar() -> Element {
 				}
 				div { class: "pb-meta",
 					if let Some(info) = &info {
-						div { class: "pb-title ellipsis", onclick: open_now_playing, "{info.title}" }
+						button {
+							class: "pb-title ellipsis",
+							title: "{info.title}",
+							"aria-label": "「{info.title}」をフルスクリーンで表示",
+							onclick: open_now_playing,
+							"{info.title}"
+						}
 						div { class: "pb-subtitle ellipsis", "{info.artist} — {info.album}" }
 					} else {
 						div { class: "pb-title idle", "再生していません" }
@@ -167,19 +194,29 @@ pub fn PlayerBar() -> Element {
 				button {
 					class: if queue_open { "icon-button with-badge active" } else { "icon-button with-badge" },
 					title: "次に再生",
-					"aria-label": "キューを表示",
+					"aria-label": queue_label,
 					"aria-pressed": queue_open,
-					onclick: move |_| {
-						let mut open = ctx.queue_open;
-						open.toggle();
-					},
+					onclick: move |_| ctx.toggle_queue(),
 					{icons::queue()}
 					if queued() > 0 {
-						span { class: "badge", "{queued}" }
+						span { class: "badge", "aria-hidden": "true", {badge_text(queued())} }
 					}
 				}
 				VolumeControl {}
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn badge_caps_at_ninety_nine() {
+		assert_eq!(badge_text(1), "1");
+		assert_eq!(badge_text(99), "99");
+		assert_eq!(badge_text(100), "99+");
+		assert_eq!(badge_text(12_345), "99+");
 	}
 }

@@ -4,6 +4,7 @@
 //! [`AudioCommand`]s for an [`AudioBackend`]. It never blocks on audio, so it can live inside a
 //! UI signal. Tests drive it with a recording backend instead of real audio hardware.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use crate::domain::{
 	AlbumSummary, ArtistSummary, ArtworkAsset, ArtworkId, PlaybackQueue, PlaylistStore, PreviousAction, RepeatMode,
 	SortField, SortOrder, ThemeMode, Track, TrackId, album_summaries, artist_summaries, sorted_tracks,
 };
-use crate::storage::PersistedState;
+use crate::storage::{PersistedState, prune_unused_artworks};
 
 /// Outcome of [`AppState::import_tracks`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -26,13 +27,38 @@ pub struct ImportReport {
 }
 
 /// Key used to detect the same file imported twice. Windows paths are compared case-insensitively.
-fn path_key(path: &Path) -> String {
+fn path_key(path: &Path) -> Cow<'_, str> {
 	let text = path.to_string_lossy();
 	if cfg!(windows) {
-		text.replace('/', "\\").to_lowercase()
+		Cow::Owned(text.replace('/', "\\").to_lowercase())
 	} else {
-		text.into_owned()
+		text
 	}
+}
+
+/// Returns `true` when `path` must go through [`normalize_path`] before it can identify a file:
+/// it is relative, carries a Windows verbatim prefix, or contains `.` or `..` segments.
+///
+/// Skipping canonicalization for paths that are already clean avoids one file system call per
+/// imported track ([`crate::audio::scan_paths`] already returns normalized paths).
+fn needs_normalization(path: &Path) -> bool {
+	if !path.is_absolute() {
+		return true;
+	}
+	let text = path.to_string_lossy();
+	if cfg!(windows) && text.starts_with(r"\\?\") {
+		return true;
+	}
+	let is_separator = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+	text.split(is_separator)
+		.any(|segment| segment == "." || segment == "..")
+}
+
+/// Library duration of a track as a [`Duration`], or `None` when it is unknown.
+fn known_duration(track: &Track) -> Option<Duration> {
+	Duration::try_from_secs_f64(track.duration_secs)
+		.ok()
+		.filter(|d| !d.is_zero())
 }
 
 /// The whole application state.
@@ -60,6 +86,8 @@ pub struct AppState {
 	loaded_track: Option<TrackId>,
 	/// Highest `TrackFinished::playback_id` already handled.
 	last_finished_playback_id: u64,
+	/// Tracks that failed to load in a row, without a successful load or a user action in between.
+	load_failures: usize,
 	/// Set when `artworks` changed since the last [`Self::take_artworks_dirty`].
 	artworks_dirty: bool,
 }
@@ -88,14 +116,18 @@ impl AppState {
 
 	/// Restores state saved with [`Self::to_persisted`]. Volume and mute are pushed to `audio`.
 	///
-	/// Nothing starts playing: the restored current track is loaded on the next play request.
+	/// Artwork that no track uses is dropped; [`Self::artworks_dirty`] then reports `true` so the
+	/// cleaned cache gets saved. Nothing starts playing: the restored current track is loaded on
+	/// the next play request.
 	pub fn from_persisted(
 		state: PersistedState,
 		artworks: HashMap<ArtworkId, ArtworkAsset>,
 		audio: Arc<dyn AudioBackend>,
 	) -> Self {
 		let mut state = state;
+		let mut artworks = artworks;
 		state.prune_dangling_references();
+		let artworks_dirty = prune_unused_artworks(&mut artworks, &state.tracks) > 0;
 		let track_order: Vec<TrackId> = state.tracks.iter().map(|t| t.id).collect();
 		let tracks = state.tracks.into_iter().map(|t| (t.id, t)).collect();
 		let volume = if state.volume.is_finite() {
@@ -122,7 +154,8 @@ impl AppState {
 			audio,
 			loaded_track: None,
 			last_finished_playback_id: 0,
-			artworks_dirty: false,
+			load_failures: 0,
+			artworks_dirty,
 		}
 	}
 
@@ -146,6 +179,11 @@ impl AppState {
 		}
 	}
 
+	/// Returns `true` when `artworks` changed and has not been saved yet (see [`Self::take_artworks_dirty`]).
+	pub fn artworks_dirty(&self) -> bool {
+		self.artworks_dirty
+	}
+
 	/// Returns `true` once after `artworks` changed, so callers only rewrite the artwork file when needed.
 	pub fn take_artworks_dirty(&mut self) -> bool {
 		std::mem::take(&mut self.artworks_dirty)
@@ -158,11 +196,14 @@ impl AppState {
 	/// Files are identified by their normalized path, so importing the same file again (even via
 	/// a different relative path) does not create a second entry.
 	pub fn import_tracks(&mut self, imported: Vec<(Track, Option<(ArtworkId, ArtworkAsset)>)>) -> ImportReport {
-		let mut known: HashSet<String> = self.tracks.values().map(|t| path_key(&t.path)).collect();
+		let mut known: HashSet<String> = HashSet::with_capacity(self.tracks.len() + imported.len());
+		known.extend(self.tracks.values().map(|t| path_key(&t.path).into_owned()));
 		let mut report = ImportReport::default();
 		for (mut track, artwork) in imported {
-			track.path = normalize_path(&track.path);
-			if !known.insert(path_key(&track.path)) || self.tracks.contains_key(&track.id) {
+			if needs_normalization(&track.path) {
+				track.path = normalize_path(&track.path);
+			}
+			if !known.insert(path_key(&track.path).into_owned()) || self.tracks.contains_key(&track.id) {
 				report.duplicates += 1;
 				continue;
 			}
@@ -243,21 +284,30 @@ impl AppState {
 
 	// ----- Playback -----
 
-	/// Loads and plays `queue.current`, or stops if there is none (or it is not in the library).
-	fn start_current(&mut self) {
+	/// Loads `queue.current` (paused at `start` when `paused`), or stops if there is none (or it
+	/// is not in the library).
+	fn load_current(&mut self, paused: bool, start: Option<Duration>) {
 		match self.current_track() {
 			Some(track) => {
 				let command = AudioCommand::LoadAndPlay {
 					path: track.path.clone(),
 					track_id: track.id,
+					paused,
+					start_pos: start,
+					duration: known_duration(track),
 				};
 				self.loaded_track = Some(track.id);
 				self.audio.send(command);
-				self.is_playing = true;
-				self.position_secs = 0.0;
+				self.is_playing = !paused;
+				self.position_secs = start.map_or(0.0, |d| d.as_secs_f64());
 			}
 			None => self.stop_playback(),
 		}
+	}
+
+	/// Loads and plays `queue.current` from the beginning, or stops if there is none.
+	fn start_current(&mut self) {
+		self.load_current(false, None);
 	}
 
 	fn stop_playback(&mut self) {
@@ -265,6 +315,14 @@ impl AppState {
 		self.loaded_track = None;
 		self.is_playing = false;
 		self.position_secs = 0.0;
+	}
+
+	/// Advances the queue and starts the next track, or stops at the end of the queue.
+	fn advance(&mut self, auto_advance: bool) {
+		match self.queue.next(auto_advance) {
+			Some(_) => self.start_current(),
+			None => self.stop_playback(),
+		}
 	}
 
 	/// Starts playing `list` from `start_index`. Unknown track ids are ignored.
@@ -277,6 +335,7 @@ impl AppState {
 			return;
 		};
 		if self.queue.play_from_list(&playable, start).is_some() {
+			self.load_failures = 0;
 			self.start_current();
 		}
 	}
@@ -286,6 +345,7 @@ impl AppState {
 		if self.queue.current.is_none() {
 			return;
 		}
+		self.load_failures = 0;
 		if self.is_playing {
 			self.audio.send(AudioCommand::Pause);
 			self.is_playing = false;
@@ -299,14 +359,13 @@ impl AppState {
 
 	/// Skips to the next track (`auto_advance == false`) or handles the end of a track (`true`).
 	pub fn next_track(&mut self, auto_advance: bool) {
-		match self.queue.next(auto_advance) {
-			Some(_) => self.start_current(),
-			None => self.stop_playback(),
-		}
+		self.load_failures = 0;
+		self.advance(auto_advance);
 	}
 
 	/// Restarts the current track, or goes back to the previous one within the first three seconds.
 	pub fn previous_track(&mut self) {
+		self.load_failures = 0;
 		match self.queue.previous_or_restart(self.position_secs) {
 			PreviousAction::RestartCurrent => {
 				if self.loaded_track.is_some() && self.loaded_track == self.queue.current {
@@ -322,6 +381,9 @@ impl AppState {
 	}
 
 	/// Seeks within the current track. The position is clamped to the track duration.
+	///
+	/// A restored track that is not loaded yet is loaded paused at the requested position, so
+	/// nothing is heard until the user presses play.
 	pub fn seek(&mut self, secs: f64) {
 		let Some(track) = self.current_track() else {
 			return;
@@ -332,19 +394,20 @@ impl AppState {
 			f64::MAX
 		};
 		let secs = if secs.is_finite() { secs.clamp(0.0, max) } else { 0.0 };
+		let position = Duration::try_from_secs_f64(secs).unwrap_or_default();
+		self.load_failures = 0;
 		if self.loaded_track != self.queue.current {
-			// The restored track is not loaded yet: load it paused at the requested position.
-			self.start_current();
-			self.audio.send(AudioCommand::Pause);
-			self.is_playing = false;
+			self.load_current(true, Some(position));
+		} else {
+			self.audio.send(AudioCommand::Seek(position));
 		}
-		self.audio.send(AudioCommand::Seek(Duration::from_secs_f64(secs)));
 		self.position_secs = secs;
 	}
 
 	/// Queues a track right after the current one (starts it if nothing is playing).
 	pub fn play_next(&mut self, track_id: TrackId) {
 		if self.tracks.contains_key(&track_id) && self.queue.play_next(track_id).is_some() {
+			self.load_failures = 0;
 			self.start_current();
 		}
 	}
@@ -352,6 +415,7 @@ impl AppState {
 	/// Appends a track to the manual queue (starts it if nothing is playing).
 	pub fn add_to_queue(&mut self, track_id: TrackId) {
 		if self.tracks.contains_key(&track_id) && self.queue.add_to_queue(track_id).is_some() {
+			self.load_failures = 0;
 			self.start_current();
 		}
 	}
@@ -359,6 +423,7 @@ impl AppState {
 	/// Plays `queue.up_next[index]`.
 	pub fn jump_to_up_next(&mut self, index: usize) {
 		if self.queue.jump_to_up_next(index).is_some() {
+			self.load_failures = 0;
 			self.start_current();
 		}
 	}
@@ -366,6 +431,7 @@ impl AppState {
 	/// Plays `queue.upcoming[index]`.
 	pub fn jump_to_upcoming(&mut self, index: usize) {
 		if self.queue.jump_to_upcoming(index).is_some() {
+			self.load_failures = 0;
 			self.start_current();
 		}
 	}
@@ -373,6 +439,7 @@ impl AppState {
 	/// Plays `queue.history[index]`.
 	pub fn jump_to_history(&mut self, index: usize) {
 		if self.queue.jump_to_history(index).is_some() {
+			self.load_failures = 0;
 			self.start_current();
 		}
 	}
@@ -413,15 +480,31 @@ impl AppState {
 	}
 
 	/// Sets the volume (clamped to `0.0..=1.0`). Raising the volume while muted unmutes.
+	///
+	/// Non-finite values are ignored.
 	pub fn set_volume(&mut self, volume: f32) {
-		self.volume = if volume.is_finite() {
-			volume.clamp(0.0, 1.0)
-		} else {
-			self.volume
-		};
+		if !volume.is_finite() {
+			return;
+		}
+		self.volume = volume.clamp(0.0, 1.0);
 		self.audio.send(AudioCommand::SetVolume(self.volume));
 		if self.muted && self.volume > 0.0 {
 			self.muted = false;
+			self.audio.send(AudioCommand::SetMuted(false));
+		}
+	}
+
+	/// Applies a volume to the audio output only, without changing the state.
+	///
+	/// Used while the volume slider is dragged; call [`Self::set_volume`] with the final value
+	/// when the drag ends. Non-finite values are ignored.
+	pub fn preview_volume(&self, volume: f32) {
+		if !volume.is_finite() {
+			return;
+		}
+		let volume = volume.clamp(0.0, 1.0);
+		self.audio.send(AudioCommand::SetVolume(volume));
+		if self.muted && volume > 0.0 {
 			self.audio.send(AudioCommand::SetMuted(false));
 		}
 	}
@@ -445,30 +528,74 @@ impl AppState {
 	}
 
 	/// Polls the backend and applies [`Self::handle_audio_tick`].
-	pub fn poll_audio(&mut self) {
+	pub fn poll_audio(&mut self) -> bool {
 		let snapshot = self.audio.snapshot();
-		self.handle_audio_tick(&snapshot);
+		self.handle_audio_tick(&snapshot)
+	}
+
+	/// Returns `true` when [`Self::handle_audio_tick`] would change something for `snapshot`.
+	///
+	/// Cheap enough to call on every poll, so callers can avoid taking a write lock otherwise.
+	pub fn wants_audio_tick(&self, snapshot: &AudioSnapshot) -> bool {
+		let loaded = self.loaded_track.is_some() && snapshot.current_track_id == self.loaded_track;
+		snapshot.last_error != self.last_error
+			|| (loaded && self.load_failures > 0)
+			|| snapshot.finished_track_event.is_some_and(|event| {
+				event.playback_id > self.last_finished_playback_id
+					&& (event.failed || self.is_playing || Some(event.track_id) != self.loaded_track)
+			})
 	}
 
 	/// Applies a player snapshot: refreshes the position and error, and advances the queue
-	/// (or repeats) when the loaded track finished.
+	/// (or repeats) when the loaded track finished. Returns `true` when the queue or the playback
+	/// state changed and should be saved.
 	///
-	/// Each finished event is handled at most once, and events from an earlier load are ignored.
-	pub fn handle_audio_tick(&mut self, snapshot: &AudioSnapshot) {
+	/// - Each event is handled at most once, and events from an earlier load are ignored.
+	/// - An end-of-track event that arrives while paused is left pending instead of being
+	///   dropped, so it is not lost to a race with the user's pause.
+	/// - When the loaded track fails to load, playback skips ahead. After as many failures in a
+	///   row as there are tracks in the library (or at the end of the queue), playback stops
+	///   cleanly instead of claiming to play.
+	pub fn handle_audio_tick(&mut self, snapshot: &AudioSnapshot) -> bool {
 		self.last_error.clone_from(&snapshot.last_error);
 		if self.loaded_track.is_some() && snapshot.current_track_id == self.loaded_track {
 			self.position_secs = snapshot.position_secs;
+			// The worker only reports a track as current after loading it successfully.
+			self.load_failures = 0;
 		}
 		let Some(event) = snapshot.finished_track_event else {
-			return;
+			return false;
 		};
 		if event.playback_id <= self.last_finished_playback_id {
-			return;
+			return false;
+		}
+		if Some(event.track_id) != self.loaded_track {
+			// The event belongs to a track that was replaced since; it can never apply again.
+			self.last_finished_playback_id = event.playback_id;
+			return false;
+		}
+		if event.failed {
+			self.last_finished_playback_id = event.playback_id;
+			self.loaded_track = None;
+			self.position_secs = 0.0;
+			if !self.is_playing {
+				return false;
+			}
+			self.load_failures += 1;
+			if self.load_failures >= self.tracks.len().max(1) {
+				self.stop_playback();
+			} else {
+				// Repeat one would reload the same unreadable file, so a failure always moves on.
+				self.advance(self.queue.repeat != RepeatMode::One);
+			}
+			return true;
+		}
+		if !self.is_playing {
+			return false;
 		}
 		self.last_finished_playback_id = event.playback_id;
-		if Some(event.track_id) == self.loaded_track && self.is_playing {
-			self.next_track(true);
-		}
+		self.advance(true);
+		true
 	}
 }
 
@@ -522,13 +649,30 @@ mod tests {
 		(state, backend, ids)
 	}
 
-	fn finished(state: &mut AppState, track_id: TrackId, playback_id: u64) {
+	fn finished(state: &mut AppState, track_id: TrackId, playback_id: u64) -> bool {
 		let snapshot = AudioSnapshot {
 			current_track_id: Some(track_id),
-			finished_track_event: Some(TrackFinished { track_id, playback_id }),
+			finished_track_event: Some(TrackFinished {
+				track_id,
+				playback_id,
+				failed: false,
+			}),
 			..AudioSnapshot::default()
 		};
-		state.handle_audio_tick(&snapshot);
+		state.handle_audio_tick(&snapshot)
+	}
+
+	fn failed(state: &mut AppState, track_id: TrackId, playback_id: u64) -> bool {
+		let snapshot = AudioSnapshot {
+			last_error: Some("broken".to_owned()),
+			finished_track_event: Some(TrackFinished {
+				track_id,
+				playback_id,
+				failed: true,
+			}),
+			..AudioSnapshot::default()
+		};
+		state.handle_audio_tick(&snapshot)
 	}
 
 	#[test]
@@ -637,11 +781,11 @@ mod tests {
 		state.play_tracks(&ids, 0);
 		backend.take();
 
-		finished(&mut state, ids[0], 1);
+		assert!(finished(&mut state, ids[0], 1));
 		assert_eq!(state.queue.current, Some(ids[1]));
 		assert!(backend.take().iter().any(loaded(ids[1])));
 		// The same event delivered again is ignored.
-		finished(&mut state, ids[0], 1);
+		assert!(!finished(&mut state, ids[0], 1));
 		assert!(backend.take().is_empty());
 
 		assert_eq!(state.cycle_repeat(), RepeatMode::All);
@@ -723,8 +867,10 @@ mod tests {
 		);
 		state.set_volume(0.3);
 		assert!(!state.muted, "changing the volume unmutes");
+		backend.take();
 		state.set_volume(f32::NAN);
 		assert_eq!(state.volume, 0.3);
+		assert!(backend.take().is_empty(), "non-finite volumes are ignored");
 
 		state.set_theme(ThemeMode::Dark);
 		assert_eq!(state.toggle_theme(), ThemeMode::Light);
@@ -738,14 +884,168 @@ mod tests {
 
 		state.seek(500.0);
 		let commands = backend.take();
-		assert!(commands.iter().any(loaded(ids[0])));
-		assert!(commands.contains(&AudioCommand::Pause));
-		assert_eq!(commands.last(), Some(&AudioCommand::Seek(Duration::from_secs(100))));
+		assert_eq!(commands.len(), 1, "a single paused load, no audible blip: {commands:?}");
+		assert!(matches!(
+			&commands[0],
+			AudioCommand::LoadAndPlay { track_id, paused: true, start_pos: Some(start), duration: Some(duration), .. }
+				if *track_id == ids[0] && *start == Duration::from_secs(100) && *duration == Duration::from_secs(100)
+		));
 		assert!(!state.is_playing);
 		assert_eq!(state.position_secs, 100.0);
 
 		state.toggle_play_pause();
 		assert_eq!(backend.take(), vec![AudioCommand::Play]);
+
+		// Once loaded, seeking is a plain seek; non-finite input goes to the start.
+		state.seek(f64::NAN);
+		assert_eq!(backend.take(), vec![AudioCommand::Seek(Duration::ZERO)]);
+		state.seek(f64::INFINITY);
+		assert_eq!(backend.take(), vec![AudioCommand::Seek(Duration::ZERO)]);
+	}
+
+	#[test]
+	fn seek_without_known_duration_never_panics() {
+		let (mut state, backend, ids) = setup(1);
+		state.tracks.get_mut(&ids[0]).unwrap().duration_secs = 0.0;
+		state.play_tracks(&ids, 0);
+		backend.take();
+		state.seek(1e300);
+		assert_eq!(backend.take(), vec![AudioCommand::Seek(Duration::ZERO)]);
+	}
+
+	#[test]
+	fn load_failures_skip_ahead_and_stop_at_the_cap() {
+		let (mut state, backend, ids) = setup(3);
+		state.play_tracks(&ids, 0);
+		backend.take();
+
+		let event = AudioSnapshot {
+			last_error: Some("broken".to_owned()),
+			finished_track_event: Some(TrackFinished {
+				track_id: ids[0],
+				playback_id: 1,
+				failed: true,
+			}),
+			..AudioSnapshot::default()
+		};
+		assert!(state.wants_audio_tick(&event));
+		assert!(failed(&mut state, ids[0], 1));
+		assert!(!state.wants_audio_tick(&event), "the failure was consumed");
+		assert_eq!(state.queue.current, Some(ids[1]));
+		assert!(backend.take().iter().any(loaded(ids[1])));
+		assert!(state.is_playing);
+		assert_eq!(state.last_error.as_deref(), Some("broken"));
+
+		// Repeat one does not retry the broken file.
+		state.cycle_repeat();
+		state.cycle_repeat();
+		assert!(failed(&mut state, ids[1], 2));
+		assert_eq!(state.queue.current, Some(ids[2]));
+
+		// The third failure in a row reaches the cap (three tracks) and stops cleanly.
+		assert!(failed(&mut state, ids[2], 3));
+		assert!(!state.is_playing);
+		assert_eq!(backend.take().last(), Some(&AudioCommand::Stop));
+		assert!(!failed(&mut state, ids[2], 3), "the same event is handled once");
+	}
+
+	#[test]
+	fn a_successful_load_resets_the_failure_counter() {
+		let (mut state, backend, ids) = setup(2);
+		state.play_tracks(&ids, 0);
+		assert!(failed(&mut state, ids[0], 1));
+		assert_eq!(state.queue.current, Some(ids[1]));
+		let playing = AudioSnapshot {
+			current_track_id: Some(ids[1]),
+			is_playing: true,
+			position_secs: 0.5,
+			last_error: Some("broken".to_owned()),
+			..AudioSnapshot::default()
+		};
+		assert!(state.wants_audio_tick(&playing));
+		assert!(!state.handle_audio_tick(&playing));
+		assert!(!state.wants_audio_tick(&playing));
+		assert_eq!(state.position_secs, 0.5);
+
+		// With the counter reset, a later failure skips ahead again instead of stopping.
+		state.cycle_repeat();
+		backend.take();
+		assert!(failed(&mut state, ids[1], 2));
+		assert!(state.is_playing);
+		assert!(backend.take().iter().any(loaded(ids[0])));
+	}
+
+	#[test]
+	fn failure_at_the_end_of_the_queue_stops() {
+		let (mut state, backend, ids) = setup(2);
+		state.play_tracks(&ids, 1);
+		backend.take();
+		assert!(failed(&mut state, ids[1], 1));
+		assert!(!state.is_playing);
+		assert_eq!(backend.take(), vec![AudioCommand::Stop]);
+	}
+
+	#[test]
+	fn end_of_track_while_paused_stays_pending() {
+		let (mut state, backend, ids) = setup(2);
+		state.play_tracks(&ids, 0);
+		state.toggle_play_pause();
+		backend.take();
+
+		let snapshot = AudioSnapshot {
+			current_track_id: Some(ids[0]),
+			finished_track_event: Some(TrackFinished {
+				track_id: ids[0],
+				playback_id: 1,
+				failed: false,
+			}),
+			..AudioSnapshot::default()
+		};
+		assert!(!state.wants_audio_tick(&snapshot));
+		assert!(!state.handle_audio_tick(&snapshot));
+		assert_eq!(state.queue.current, Some(ids[0]), "a paused track does not advance");
+
+		// Resuming consumes the pending end and moves on.
+		state.toggle_play_pause();
+		assert!(state.wants_audio_tick(&snapshot));
+		assert!(state.handle_audio_tick(&snapshot));
+		assert_eq!(state.queue.current, Some(ids[1]));
+	}
+
+	#[test]
+	fn preview_volume_only_talks_to_the_backend() {
+		let (mut state, backend, _) = setup(0);
+		state.toggle_mute();
+		backend.take();
+		state.preview_volume(0.6);
+		assert_eq!(
+			backend.take(),
+			vec![AudioCommand::SetVolume(0.6), AudioCommand::SetMuted(false)]
+		);
+		assert_eq!(state.volume, 1.0);
+		assert!(state.muted);
+		state.preview_volume(f32::INFINITY);
+		assert!(backend.take().is_empty());
+	}
+
+	#[test]
+	fn unused_artwork_is_pruned_on_restore() {
+		let (state, _backend, ids) = setup(1);
+		let mut persisted = state.to_persisted();
+		persisted.tracks[0].artwork_id = Some(ArtworkId("used".to_owned()));
+		let asset = ArtworkAsset {
+			data_uri: String::new(),
+			accent_rgb: [0; 3],
+		};
+		let artworks = HashMap::from([
+			(ArtworkId("used".to_owned()), asset.clone()),
+			(ArtworkId("orphan".to_owned()), asset),
+		]);
+		let mut restored = AppState::from_persisted(persisted, artworks, Arc::new(NullAudioBackend));
+		assert!(restored.artworks_dirty());
+		assert!(restored.take_artworks_dirty());
+		assert_eq!(restored.artworks.len(), 1);
+		assert!(restored.artwork_for(ids[0]).is_some());
 	}
 
 	#[test]

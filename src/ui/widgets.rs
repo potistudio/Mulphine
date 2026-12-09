@@ -1,5 +1,7 @@
 //! Small building blocks shared by several screens.
 
+use std::rc::Rc;
+
 use dioxus::prelude::*;
 
 use super::app::{Route, TrackMenu, use_ctx};
@@ -116,14 +118,19 @@ pub fn Scrubber(duration: f64, #[props(default, into)] class: String) -> Element
 }
 
 /// Mute button and volume slider.
+///
+/// While the thumb is dragged the value lives in local state and only the audio output follows
+/// it; the state is updated and saved once on release, so dragging does not re-render the app.
 #[component]
 pub fn VolumeControl(#[props(default, into)] class: String) -> Element {
 	let ctx = use_ctx();
-	let (volume, muted) = {
+	let mut preview = use_signal(|| None::<f32>);
+	let levels = use_memo(move || {
 		let state = ctx.state.read();
 		(state.volume, state.muted)
-	};
-	let shown = if muted { 0.0 } else { volume };
+	});
+	let (volume, muted) = levels();
+	let shown = preview().unwrap_or(if muted { 0.0 } else { volume });
 	let percent = shown * 100.0;
 	let label = if muted { "消音を解除" } else { "消音" };
 
@@ -133,10 +140,11 @@ pub fn VolumeControl(#[props(default, into)] class: String) -> Element {
 				class: "icon-button small",
 				title: label,
 				"aria-label": label,
+				"aria-pressed": muted,
 				onclick: move |_| ctx.toggle_mute(),
-				if muted || volume <= 0.0 {
+				if shown <= 0.0 {
 					{icons::volume_mute()}
-				} else if volume < 0.5 {
+				} else if shown < 0.5 {
 					{icons::volume_low()}
 				} else {
 					{icons::volume_high()}
@@ -146,6 +154,7 @@ pub fn VolumeControl(#[props(default, into)] class: String) -> Element {
 				class: "range",
 				r#type: "range",
 				"aria-label": "音量",
+				"aria-valuetext": format!("{}%", percent.round()),
 				min: "0",
 				max: "1",
 				step: "0.01",
@@ -153,10 +162,16 @@ pub fn VolumeControl(#[props(default, into)] class: String) -> Element {
 				style: "--fill: {percent}%;",
 				oninput: move |event| {
 					if let Ok(value) = event.value().parse::<f32>() {
-						ctx.set_volume(value);
+						preview.set(Some(value));
+						ctx.preview_volume(value);
 					}
 				},
-				onchange: move |_| ctx.save(),
+				onchange: move |event| {
+					if let Ok(value) = event.value().parse::<f32>() {
+						ctx.commit_volume(value);
+					}
+					preview.set(None);
+				},
 			}
 		}
 	}
@@ -168,6 +183,23 @@ pub enum RowLead {
 	Artwork,
 	/// Track or list number.
 	Number(usize),
+}
+
+/// Side of a row where a dragged row will land.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropEdge {
+	Top,
+	Bottom,
+}
+
+impl DropEdge {
+	/// Row class showing the drop indicator.
+	pub fn class(self) -> &'static str {
+		match self {
+			Self::Top => " drop-before",
+			Self::Bottom => " drop-after",
+		}
+	}
 }
 
 /// Drag-and-drop state shared by the rows of one list.
@@ -187,7 +219,38 @@ pub fn use_drag_state() -> DragState {
 	})
 }
 
+/// Where a row dragged from `from` lands when dropped on `over`.
+///
+/// Moving down inserts after the target and moving up inserts before it, matching
+/// `reorder_track(from, over)`.
+pub fn drop_edge(from: usize, over: usize) -> Option<DropEdge> {
+	match from.cmp(&over) {
+		std::cmp::Ordering::Less => Some(DropEdge::Bottom),
+		std::cmp::Ordering::Greater => Some(DropEdge::Top),
+		std::cmp::Ordering::Equal => None,
+	}
+}
+
 impl DragState {
+	/// Starts dragging the row at `index`.
+	pub fn start(mut self, index: usize) {
+		self.from.set(Some(index));
+	}
+
+	/// Marks the row at `index` as the one under the pointer.
+	pub fn enter(mut self, index: usize) {
+		if *self.over.peek() != Some(index) {
+			self.over.set(Some(index));
+		}
+	}
+
+	/// Clears the drop indicator when the pointer leaves the row at `index`.
+	pub fn leave(mut self, index: usize) {
+		if *self.over.peek() == Some(index) {
+			self.over.set(None);
+		}
+	}
+
 	/// Ends the drag and returns `(from, to)` when it moves a row.
 	pub fn finish(mut self, to: usize) -> Option<(usize, usize)> {
 		let from = self.from.take();
@@ -196,14 +259,31 @@ impl DragState {
 	}
 
 	pub fn cancel(mut self) {
-		self.from.set(None);
-		self.over.set(None);
+		if self.from.peek().is_some() {
+			self.from.set(None);
+		}
+		if self.over.peek().is_some() {
+			self.over.set(None);
+		}
 	}
 
-	/// Index to highlight as drop target.
-	pub fn target(&self) -> Option<usize> {
+	/// `true` while a row of this list is dragged. Subscribes the caller.
+	pub fn active(&self) -> bool {
+		(self.from)().is_some()
+	}
+
+	/// Drop indicator of the row at `index`. Subscribes the caller.
+	pub fn edge(&self, index: usize) -> Option<DropEdge> {
 		let (from, over) = ((self.from)(), (self.over)());
-		over.filter(|&over| from.is_some_and(|from| from != over))
+		match (from, over) {
+			(Some(from), Some(over)) if over == index => drop_edge(from, over),
+			_ => None,
+		}
+	}
+
+	/// `true` for the row being dragged. Subscribes the caller.
+	pub fn is_dragging(&self, index: usize) -> bool {
+		(self.from)() == Some(index)
 	}
 }
 
@@ -216,7 +296,30 @@ pub struct PlaylistSlot {
 	pub drag: DragState,
 }
 
+/// Opens the track context menu below `anchor`, or at the pointer when the element cannot be
+/// measured.
+pub fn open_menu_at(mut signal: Signal<Option<TrackMenu>>, menu: TrackMenu, anchor: Option<Rc<MountedData>>) {
+	let Some(anchor) = anchor else {
+		signal.set(Some(menu));
+		return;
+	};
+	spawn(async move {
+		let placed = match anchor.get_client_rect().await {
+			Ok(rect) => TrackMenu {
+				x: rect.min_x(),
+				y: rect.max_y() + 4.0,
+				..menu
+			},
+			Err(_) => menu,
+		};
+		signal.set(Some(placed));
+	});
+}
+
 /// One song in a track list.
+///
+/// The drop indicator and the dragged state come in as props computed by the list, so that only
+/// the affected rows re-render while dragging.
 #[component]
 pub fn TrackRow(
 	track: Track,
@@ -225,54 +328,68 @@ pub fn TrackRow(
 	is_current: bool,
 	is_playing: bool,
 	slot: Option<PlaylistSlot>,
-	#[props(default)] drop_target: bool,
+	#[props(default)] drop_edge: Option<DropEdge>,
+	#[props(default)] dragging: bool,
 	on_play: EventHandler<()>,
 ) -> Element {
 	let ctx = use_ctx();
+	let mut more_button = use_signal(|| None::<Rc<MountedData>>);
 	let id = track.id;
 	let duration = format_duration(track.duration_secs);
 	let album_route = Route::AlbumDetail(album_key(&track.album, track.display_album_artist()));
 	let artist_route = Route::ArtistDetail(artist_key(&track.artist));
-	let playlist_slot = slot.map(|s| (s.playlist_id, s.index));
+	let playlist = slot.map(|s| s.playlist_id);
 	let class = format!(
-		"track-row{}{}{}{}",
+		"track-row{}{}{}{}{}",
 		if show_album { " with-album" } else { " no-album" },
 		if is_current { " current" } else { "" },
 		if slot.is_some() { " reorderable" } else { "" },
-		if drop_target { " drop-target" } else { "" },
+		drop_edge.map_or("", DropEdge::class),
+		if dragging { " dragging" } else { "" },
 	);
-	let open_menu = move |event: MouseEvent| {
-		event.prevent_default();
-		event.stop_propagation();
-		let point = event.client_coordinates();
-		let mut menu = ctx.menu;
-		menu.set(Some(TrackMenu {
-			track_id: id,
-			x: point.x,
-			y: point.y,
-			playlist_slot,
-		}));
+	let menu_at = move |x: f64, y: f64| TrackMenu {
+		track_id: id,
+		x,
+		y,
+		playlist,
 	};
+	let play_label = if is_current && is_playing {
+		format!("「{}」を一時停止", track.title)
+	} else {
+		format!("「{}」を再生", track.title)
+	};
+	let more_label = format!("「{}」のその他の操作", track.title);
 
 	rsx! {
 		div {
 			class,
 			role: "row",
+			"aria-current": if is_current { "true" } else { "false" },
 			draggable: if slot.is_some() { "true" } else { "false" },
 			"data-dnd": slot.is_some(),
+			"data-dnd-group": if slot.is_some() { "playlist" } else { "" },
 			ondoubleclick: move |_| on_play.call(()),
-			oncontextmenu: open_menu,
+			oncontextmenu: move |event| {
+				event.prevent_default();
+				event.stop_propagation();
+				let point = event.client_coordinates();
+				let mut menu = ctx.menu;
+				menu.set(Some(menu_at(point.x, point.y)));
+			},
 			ondragstart: move |_| {
-				if let Some(mut slot) = slot {
-					slot.drag.from.set(Some(slot.index));
+				if let Some(slot) = slot {
+					slot.drag.start(slot.index);
 				}
 			},
 			ondragover: move |event| {
-				if let Some(mut slot) = slot {
+				if let Some(slot) = slot {
 					event.prevent_default();
-					if *slot.drag.over.peek() != Some(slot.index) {
-						slot.drag.over.set(Some(slot.index));
-					}
+					slot.drag.enter(slot.index);
+				}
+			},
+			ondragleave: move |_| {
+				if let Some(slot) = slot {
+					slot.drag.leave(slot.index);
 				}
 			},
 			ondrop: move |event| {
@@ -289,7 +406,12 @@ pub fn TrackRow(
 				}
 			},
 			if slot.is_some() {
-				div { class: "cell grip", title: "ドラッグして並べ替え", {icons::grip()} }
+				div {
+					class: "cell grip",
+					title: "ドラッグして並べ替え",
+					"aria-hidden": "true",
+					{icons::grip()}
+				}
 			}
 			div { class: "cell lead",
 				{
@@ -310,6 +432,7 @@ pub fn TrackRow(
 				button {
 					class: "lead-play",
 					title: if is_current && is_playing { "一時停止" } else { "再生" },
+					"aria-label": play_label,
 					ondoubleclick: move |event| event.stop_propagation(),
 					onclick: move |_| {
 						if is_current {
@@ -329,16 +452,20 @@ pub fn TrackRow(
 				span { class: "ellipsis", title: "{track.title}", "{track.title}" }
 			}
 			div { class: "cell artist",
-				span {
-					class: "ellipsis link",
+				button {
+					class: "link ellipsis",
+					title: "{track.artist}",
+					ondoubleclick: move |event| event.stop_propagation(),
 					onclick: move |_| ctx.navigate(artist_route.clone()),
 					"{track.artist}"
 				}
 			}
 			if show_album {
 				div { class: "cell album",
-					span {
-						class: "ellipsis link",
+					button {
+						class: "link ellipsis",
+						title: "{track.album}",
+						ondoubleclick: move |event| event.stop_propagation(),
 						onclick: move |_| ctx.navigate(album_route.clone()),
 						"{track.album}"
 					}
@@ -347,22 +474,11 @@ pub fn TrackRow(
 			div {
 				class: "cell actions",
 				ondoubleclick: move |event| event.stop_propagation(),
-				button {
-					class: "row-action",
-					title: "次に再生",
-					onclick: move |_| ctx.play_next(id),
-					{icons::play_next()}
-				}
-				button {
-					class: "row-action",
-					title: "キューに追加",
-					onclick: move |_| ctx.add_to_queue(id),
-					{icons::play_last()}
-				}
 				if let Some(slot) = slot {
 					button {
 						class: "row-action",
 						title: "上へ移動",
+						"aria-label": "上へ移動",
 						disabled: slot.index == 0,
 						onclick: move |_| {
 							ctx.update(|s| s.playlists.reorder_track(slot.playlist_id, slot.index, slot.index.saturating_sub(1)).is_ok());
@@ -372,38 +488,25 @@ pub fn TrackRow(
 					button {
 						class: "row-action",
 						title: "下へ移動",
+						"aria-label": "下へ移動",
 						disabled: slot.index + 1 >= slot.len,
 						onclick: move |_| {
 							ctx.update(|s| s.playlists.reorder_track(slot.playlist_id, slot.index, slot.index + 1).is_ok());
 						},
 						{icons::arrow_down()}
 					}
-					button {
-						class: "row-action",
-						title: "プレイリストから削除",
-						onclick: move |_| {
-							ctx.update(|s| s.playlists.remove_track_at(slot.playlist_id, slot.index).is_ok());
-						},
-						{icons::close()}
-					}
-				} else {
-					button {
-						class: "row-action",
-						title: "プレイリストに追加",
-						onclick: move |_| ctx.open_modal(super::app::Modal::AddToPlaylist(id)),
-						{icons::plus()}
-					}
-					button {
-						class: "row-action danger",
-						title: "ライブラリから削除",
-						onclick: move |_| ctx.open_modal(super::app::Modal::RemoveTrack(id)),
-						{icons::trash()}
-					}
 				}
 				button {
 					class: "row-action",
 					title: "その他",
-					onclick: open_menu,
+					"aria-label": more_label,
+					"aria-haspopup": "menu",
+					onmounted: move |event| more_button.set(Some(event.data())),
+					onclick: move |event| {
+						event.stop_propagation();
+						let point = event.client_coordinates();
+						open_menu_at(ctx.menu, menu_at(point.x, point.y), more_button.peek().clone());
+					},
 					{icons::more_horiz()}
 				}
 			}
@@ -432,7 +535,7 @@ pub fn TrackListHeader(#[props(default = true)] show_album: bool, #[props(defaul
 				div { class: "cell album", "アルバム" }
 			}
 			div { class: "cell actions" }
-			div { class: "cell duration", title: "再生時間", {icons::clock()} }
+			div { class: "cell duration", title: "再生時間", "aria-label": "再生時間", {icons::clock()} }
 		}
 	}
 }
@@ -449,6 +552,15 @@ mod tests {
 		assert_eq!(format_total(3600.0), "1時間");
 		assert_eq!(format_total(2.0 * 3600.0 + 15.0 * 60.0 + 10.0), "2時間15分");
 		assert_eq!(summary_line(12, 48.0 * 60.0), "12曲・48分");
+	}
+
+	#[test]
+	fn drop_edge_follows_the_drag_direction() {
+		assert_eq!(drop_edge(0, 3), Some(DropEdge::Bottom));
+		assert_eq!(drop_edge(3, 0), Some(DropEdge::Top));
+		assert_eq!(drop_edge(2, 2), None);
+		assert_eq!(DropEdge::Top.class(), " drop-before");
+		assert_eq!(DropEdge::Bottom.class(), " drop-after");
 	}
 
 	#[test]

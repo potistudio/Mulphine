@@ -310,10 +310,13 @@ impl PlaybackQueue {
 	}
 
 	/// Clears everything after the current track. `current` and `history` are kept.
+	///
+	/// The context is cleared as well, so repeat cannot bring the cleared tracks back.
 	pub fn clear_up_next_and_upcoming(&mut self) {
 		self.up_next.clear();
 		self.upcoming.clear();
 		self.original_upcoming.clear();
+		self.context.clear();
 	}
 
 	/// Removes every reference to a track (e.g. after it was deleted from the library).
@@ -643,6 +646,22 @@ mod tests {
 		assert_eq!(q.current, Some(t[1]));
 		assert_eq!(q.history, vec![t[0]]);
 		assert!(q.up_next.is_empty() && q.upcoming.is_empty() && q.original_upcoming.is_empty());
+		assert!(q.context.is_empty());
+	}
+
+	#[test]
+	fn repeat_all_after_clear_does_not_resurrect_cleared_tracks() {
+		let t = ids(4);
+		let mut q = PlaybackQueue {
+			repeat: RepeatMode::All,
+			..Default::default()
+		};
+		q.play_from_list(&t, 0);
+		q.clear_up_next_and_upcoming();
+		// Without a context, repeat falls back to what was actually played.
+		assert_eq!(q.next(true), Some(t[0]));
+		assert!(q.upcoming.is_empty());
+		assert!(!q.context.iter().any(|id| t[1..].contains(id)));
 	}
 
 	#[test]

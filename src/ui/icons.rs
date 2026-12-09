@@ -308,6 +308,16 @@ pub fn close() -> Element {
 	}
 }
 
+/// Exclamation mark, used for error notifications.
+pub fn alert_circle() -> Element {
+	rsx! {
+		Svg {
+			path { d: "M12 6.5v7" }
+			path { d: "M12 17.3v.2" }
+		}
+	}
+}
+
 pub fn check() -> Element {
 	rsx! {
 		Svg {

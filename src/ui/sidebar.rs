@@ -213,6 +213,8 @@ fn PlaylistItem(id: PlaylistId, name: String, count: usize, active: bool) -> Ele
 			role: "button",
 			tabindex: "0",
 			title: "{name}",
+			"aria-label": "{name}（{count}曲）",
+			"aria-current": if active { "page" } else { "false" },
 			onclick: move |_| ctx.navigate(Route::PlaylistDetail(id)),
 			span { class: "nav-icon", {icons::playlist()} }
 			span { class: "nav-label ellipsis", "{name}" }

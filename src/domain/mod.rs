@@ -13,8 +13,9 @@ pub use playlist::{Playlist, PlaylistError, PlaylistId, PlaylistStore};
 pub use queue::{PlaybackQueue, PreviousAction, RepeatMode};
 pub use theme::ThemeMode;
 pub use track::{
-	AlbumSummary, ArtistSummary, ArtworkAsset, ArtworkId, SortField, SortOrder, Track, TrackId, album_summaries,
-	artist_summaries, format_duration, sorted_tracks,
+	AlbumSummary, ArtistSummary, ArtworkAsset, ArtworkId, MAX_DURATION_SECS, SortField, SortOrder, Track, TrackId,
+	album_summaries, artist_summaries, contains_ignore_case, format_duration, normalize_query, sanitize_duration_secs,
+	sorted_tracks,
 };
 
 /// Current time in seconds since the Unix epoch (0 if the system clock is before 1970).

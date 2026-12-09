@@ -6,8 +6,9 @@
 
 use std::fs::File;
 use std::io::BufReader;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -25,8 +26,18 @@ const TICK_INTERVAL: Duration = Duration::from_millis(50);
 /// A request for the audio worker.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AudioCommand {
-	/// Stops the current track, loads `path`, and starts playing it from the beginning.
-	LoadAndPlay { path: PathBuf, track_id: TrackId },
+	/// Stops the current track and loads `path`.
+	///
+	/// The track starts at `start_pos` (the beginning when `None`) and stays paused there when
+	/// `paused` is `true`. `duration` is the length known from the library; the container headers
+	/// are only probed when it is `None` or zero.
+	LoadAndPlay {
+		path: PathBuf,
+		track_id: TrackId,
+		paused: bool,
+		start_pos: Option<Duration>,
+		duration: Option<Duration>,
+	},
 	/// Resumes playback of the loaded track (restarting it if it already finished).
 	Play,
 	/// Pauses playback.
@@ -35,7 +46,7 @@ pub enum AudioCommand {
 	Stop,
 	/// Moves the playback position of the loaded track.
 	Seek(Duration),
-	/// Sets the volume. Values are clamped to `0.0..=1.0`.
+	/// Sets the volume. Values are clamped to `0.0..=1.0`; non-finite values are ignored.
 	SetVolume(f32),
 	/// Mutes or unmutes without forgetting the volume.
 	SetMuted(bool),
@@ -43,13 +54,28 @@ pub enum AudioCommand {
 	Shutdown,
 }
 
-/// Emitted once when a loaded track plays to its end.
+impl AudioCommand {
+	/// Builds a [`AudioCommand::LoadAndPlay`] that starts playing from the beginning.
+	pub fn load(path: PathBuf, track_id: TrackId) -> Self {
+		Self::LoadAndPlay {
+			path,
+			track_id,
+			paused: false,
+			start_pos: None,
+			duration: None,
+		}
+	}
+}
+
+/// Emitted once when a loaded track stops for good: it played to its end, or it failed to load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrackFinished {
 	pub track_id: TrackId,
 	/// Identifies the load that finished. Every `LoadAndPlay` gets a new, increasing id, so
 	/// consumers can process each event exactly once by remembering the last id they handled.
 	pub playback_id: u64,
+	/// `true` when the track could not be loaded (the worker then has no track loaded).
+	pub failed: bool,
 }
 
 /// Point-in-time view of the player state.
@@ -63,7 +89,7 @@ pub struct AudioSnapshot {
 	/// Duration reported by the decoder, if known.
 	pub duration_secs: Option<f64>,
 	pub current_track_id: Option<TrackId>,
-	/// The most recent natural end of a track (see [`TrackFinished::playback_id`]).
+	/// The most recent natural end or load failure of a track (see [`TrackFinished::playback_id`]).
 	pub finished_track_event: Option<TrackFinished>,
 	pub last_error: Option<String>,
 	/// `false` when no audio output device could be opened.
@@ -201,6 +227,45 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 	mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Removes commands from `batch` whose effect is fully overridden by a later command.
+///
+/// - Everything after a [`AudioCommand::Shutdown`] is dropped (the shutdown itself is kept).
+/// - Transport commands (`LoadAndPlay`, `Play`, `Pause`, `Stop`, `Seek`) before the last
+///   `LoadAndPlay` are dropped, because that load replaces the track they act on.
+/// - Only the last `SetVolume` and the last `SetMuted` are kept.
+/// - A `Seek` followed by another `Seek` (with only volume changes in between) is dropped.
+///
+/// The relative order of the remaining commands is preserved.
+pub fn coalesce_commands(mut batch: Vec<AudioCommand>) -> Vec<AudioCommand> {
+	if let Some(index) = batch.iter().position(|c| matches!(c, AudioCommand::Shutdown)) {
+		batch.truncate(index + 1);
+	}
+	let is_volume = |c: &AudioCommand| matches!(c, AudioCommand::SetVolume(_) | AudioCommand::SetMuted(_));
+	let last_load = batch
+		.iter()
+		.rposition(|c| matches!(c, AudioCommand::LoadAndPlay { .. }));
+	let last_volume = batch.iter().rposition(|c| matches!(c, AudioCommand::SetVolume(_)));
+	let last_muted = batch.iter().rposition(|c| matches!(c, AudioCommand::SetMuted(_)));
+	let mut keep = vec![true; batch.len()];
+	for (index, command) in batch.iter().enumerate() {
+		keep[index] = match command {
+			AudioCommand::SetVolume(_) => Some(index) == last_volume,
+			AudioCommand::SetMuted(_) => Some(index) == last_muted,
+			AudioCommand::Shutdown => true,
+			AudioCommand::Seek(_) if last_load.is_none_or(|load| index > load) => !batch[index + 1..]
+				.iter()
+				.find(|c| !is_volume(c))
+				.is_some_and(|c| matches!(c, AudioCommand::Seek(_))),
+			_ => last_load.is_none_or(|load| index >= load),
+		};
+	}
+	batch
+		.into_iter()
+		.zip(keep)
+		.filter_map(|(command, keep)| keep.then_some(command))
+		.collect()
+}
+
 /// The output device. Both parts must stay alive together on the worker thread.
 struct Output {
 	_stream: OutputStream,
@@ -220,6 +285,15 @@ struct Loaded {
 	finished: bool,
 }
 
+/// Parameters of [`Worker::load`].
+struct LoadRequest {
+	path: PathBuf,
+	track_id: TrackId,
+	start: Duration,
+	paused: bool,
+	duration: Option<Duration>,
+}
+
 /// State owned by the worker thread.
 struct Worker {
 	output: Option<Output>,
@@ -230,6 +304,8 @@ struct Worker {
 	finished_event: Option<TrackFinished>,
 	last_error: Option<String>,
 	snapshot: Arc<Mutex<AudioSnapshot>>,
+	/// The last value written to `snapshot`, used to skip redundant publishes.
+	published: Option<AudioSnapshot>,
 }
 
 impl Worker {
@@ -257,23 +333,66 @@ impl Worker {
 			finished_event: None,
 			last_error,
 			snapshot,
+			published: None,
 		}
 	}
 
 	fn run(mut self, commands: Receiver<AudioCommand>) {
 		self.publish();
 		loop {
+			let mut batch = Vec::new();
+			let mut disconnected = false;
 			match commands.recv_timeout(TICK_INTERVAL) {
-				Ok(AudioCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-				Ok(command) => self.handle(command),
+				Ok(command) => batch.push(command),
 				Err(RecvTimeoutError::Timeout) => {}
+				Err(RecvTimeoutError::Disconnected) => disconnected = true,
 			}
-			self.detect_end();
-			self.publish();
+			// Drain the burst that queued up meanwhile so that rapid seeks, volume drags, and track
+			// skips are applied once instead of one tick at a time.
+			while !batch.is_empty() {
+				match commands.try_recv() {
+					Ok(command) => batch.push(command),
+					Err(TryRecvError::Empty) => break,
+					Err(TryRecvError::Disconnected) => {
+						disconnected = true;
+						break;
+					}
+				}
+			}
+			let batch = coalesce_commands(batch);
+			let shutdown = batch.iter().any(|c| matches!(c, AudioCommand::Shutdown));
+
+			let step = catch_unwind(AssertUnwindSafe(|| {
+				for command in batch {
+					self.handle(command);
+				}
+				self.detect_end();
+				self.publish();
+			}));
+			if step.is_err() {
+				self.recover_from_panic();
+			}
+			if shutdown || disconnected {
+				break;
+			}
 		}
 		if let Some(sink) = self.loaded.as_ref().and_then(|l| l.sink.as_ref()) {
 			sink.stop();
 		}
+	}
+
+	/// Drops the audio output after an unexpected panic so the UI learns about it instead of freezing.
+	fn recover_from_panic(&mut self) {
+		let loaded = self.loaded.take();
+		let output = self.output.take();
+		// Dropping the sink or stream may panic again; contain it as well.
+		let _ = catch_unwind(AssertUnwindSafe(move || {
+			drop(loaded);
+			drop(output);
+		}));
+		self.finished_event = None;
+		self.last_error = Some("音声エンジンで予期しないエラーが発生したため、再生を停止しました".to_owned());
+		self.publish();
 	}
 
 	fn effective_volume(&self) -> f32 {
@@ -282,13 +401,30 @@ impl Worker {
 
 	fn handle(&mut self, command: AudioCommand) {
 		match command {
-			AudioCommand::LoadAndPlay { path, track_id } => self.load(path, track_id, Duration::ZERO, false),
+			AudioCommand::LoadAndPlay {
+				path,
+				track_id,
+				paused,
+				start_pos,
+				duration,
+			} => self.load(LoadRequest {
+				path,
+				track_id,
+				start: start_pos.unwrap_or_default(),
+				paused,
+				duration: duration.filter(|d| !d.is_zero()),
+			}),
 			AudioCommand::Play => self.play(),
 			AudioCommand::Pause => {
-				if let Some(loaded) = self.loaded.as_mut().filter(|l| !l.finished) {
+				if let Some(loaded) = self.loaded.as_mut() {
+					// A stale end-of-track event must not override the user's pause.
+					self.finished_event = None;
+					// Also remembered for a finished track, so a later seek reloads it paused.
 					loaded.paused = true;
-					if let Some(sink) = &loaded.sink {
-						sink.pause();
+					if !loaded.finished {
+						if let Some(sink) = &loaded.sink {
+							sink.pause();
+						}
 					}
 				}
 			}
@@ -299,12 +435,10 @@ impl Worker {
 			}
 			AudioCommand::Seek(position) => self.seek(position),
 			AudioCommand::SetVolume(volume) => {
-				self.volume = if volume.is_finite() {
-					volume.clamp(0.0, 1.0)
-				} else {
-					0.0
-				};
-				self.apply_volume();
+				if volume.is_finite() {
+					self.volume = volume.clamp(0.0, 1.0);
+					self.apply_volume();
+				}
 			}
 			AudioCommand::SetMuted(muted) => {
 				self.muted = muted;
@@ -325,10 +459,17 @@ impl Worker {
 		let Some(loaded) = self.loaded.as_mut() else {
 			return;
 		};
+		self.finished_event = None;
 		if loaded.finished {
 			// The sink is empty after the end of the track: reload it from the start.
-			let (path, track_id) = (loaded.path.clone(), loaded.track_id);
-			self.load(path, track_id, Duration::ZERO, false);
+			let request = LoadRequest {
+				path: loaded.path.clone(),
+				track_id: loaded.track_id,
+				start: Duration::ZERO,
+				paused: false,
+				duration: loaded.duration,
+			};
+			self.load(request);
 			return;
 		}
 		loaded.paused = false;
@@ -341,11 +482,19 @@ impl Worker {
 		let Some(loaded) = self.loaded.as_mut() else {
 			return;
 		};
+		// A stale end-of-track event must not override the user's seek.
+		self.finished_event = None;
 		let position = loaded.duration.map_or(position, |d| position.min(d));
 		if loaded.finished {
-			// Nothing is left in the sink to seek in, so reload and keep the track paused there.
-			let (path, track_id) = (loaded.path.clone(), loaded.track_id);
-			self.load(path, track_id, position, true);
+			// Nothing is left in the sink to seek in, so reload it there, keeping the paused state.
+			let request = LoadRequest {
+				path: loaded.path.clone(),
+				track_id: loaded.track_id,
+				start: position,
+				paused: loaded.paused,
+				duration: loaded.duration,
+			};
+			self.load(request);
 			return;
 		}
 		if let Some(sink) = &loaded.sink {
@@ -355,29 +504,44 @@ impl Worker {
 		}
 	}
 
-	/// Replaces the loaded track. Failures are reported through `last_error`, never by panicking.
-	fn load(&mut self, path: PathBuf, track_id: TrackId, start: Duration, paused: bool) {
+	/// Replaces the loaded track. Failures are reported through `last_error` and a failed
+	/// [`TrackFinished`] event, never by panicking.
+	fn load(&mut self, request: LoadRequest) {
+		let LoadRequest {
+			path,
+			track_id,
+			start,
+			paused,
+			duration,
+		} = request;
 		if let Some(sink) = self.loaded.take().and_then(|l| l.sink) {
 			sink.stop();
 		}
 		self.finished_event = None;
 		let playback_id = self.next_playback_id;
-		self.next_playback_id += 1;
+		self.next_playback_id = self.next_playback_id.saturating_add(1);
+		let failed = TrackFinished {
+			track_id,
+			playback_id,
+			failed: true,
+		};
 
 		let source = match open_source(&path) {
 			Ok(source) => source,
 			Err(message) => {
 				self.last_error = Some(message);
+				self.finished_event = Some(failed);
 				return;
 			}
 		};
-		let duration = probe_duration(&path);
+		let duration = duration.or_else(|| probe_duration(&path));
 
 		let sink = match &self.output {
 			Some(output) => match Sink::try_new(&output.handle) {
 				Ok(sink) => Some(sink),
 				Err(err) => {
 					self.last_error = Some(format!("再生を開始できませんでした: {err}"));
+					self.finished_event = Some(failed);
 					return;
 				}
 			},
@@ -385,8 +549,10 @@ impl Worker {
 		};
 		if let Some(sink) = &sink {
 			sink.set_volume(self.effective_volume());
+			// Appending while paused and seeking before `play` keeps the start silent.
 			sink.pause();
 			sink.append(source);
+			self.last_error = None;
 			if !start.is_zero() {
 				if let Err(err) = sink.try_seek(start) {
 					self.last_error = Some(format!("シークできませんでした: {err}"));
@@ -395,7 +561,6 @@ impl Worker {
 			if !paused {
 				sink.play();
 			}
-			self.last_error = None;
 		}
 		self.loaded = Some(Loaded {
 			path,
@@ -419,11 +584,13 @@ impl Worker {
 			self.finished_event = Some(TrackFinished {
 				track_id: loaded.track_id,
 				playback_id: loaded.playback_id,
+				failed: false,
 			});
 		}
 	}
 
-	fn publish(&self) {
+	/// Builds the snapshot of the current state.
+	fn current_snapshot(&self) -> AudioSnapshot {
 		let loaded = self.loaded.as_ref();
 		let duration_secs = loaded.and_then(|l| l.duration).map(|d| d.as_secs_f64());
 		let position_secs = match loaded {
@@ -434,8 +601,7 @@ impl Worker {
 			}
 			None => 0.0,
 		};
-		let mut snapshot = lock(&self.snapshot);
-		*snapshot = AudioSnapshot {
+		AudioSnapshot {
 			is_playing: loaded.is_some_and(|l| l.sink.is_some() && !l.paused && !l.finished),
 			is_paused: loaded.is_some_and(|l| l.paused && !l.finished),
 			position_secs,
@@ -446,7 +612,17 @@ impl Worker {
 			audio_available: self.output.is_some(),
 			volume: self.volume,
 			muted: self.muted,
-		};
+		}
+	}
+
+	/// Writes the snapshot for other threads, unless nothing changed since the last write.
+	fn publish(&mut self) {
+		let snapshot = self.current_snapshot();
+		if self.published.as_ref() == Some(&snapshot) {
+			return;
+		}
+		*lock(&self.snapshot) = snapshot.clone();
+		self.published = Some(snapshot);
 	}
 }
 
@@ -504,6 +680,12 @@ mod tests {
 
 		engine.send(AudioCommand::SetVolume(-1.0));
 		assert_eq!(wait_for(&engine, |s| s.volume == 0.0).volume, 0.0);
+
+		// Non-finite volumes are ignored, like in `AppState::set_volume`.
+		engine.send(AudioCommand::SetVolume(f32::NAN));
+		engine.send(AudioCommand::SetMuted(false));
+		let snapshot = wait_for(&engine, |s| !s.muted);
+		assert_eq!(snapshot.volume, 0.0);
 	}
 
 	#[test]
@@ -514,7 +696,7 @@ mod tests {
 		let track_id = TrackId::random();
 
 		let engine = AudioEngine::new_headless();
-		engine.send(AudioCommand::LoadAndPlay { path, track_id });
+		engine.send(AudioCommand::load(path, track_id));
 		let snapshot = wait_for(&engine, |s| s.current_track_id.is_some());
 		assert_eq!(snapshot.current_track_id, Some(track_id));
 		assert!(!snapshot.is_playing);
@@ -529,18 +711,44 @@ mod tests {
 	}
 
 	#[test]
-	fn loading_a_missing_file_reports_an_error() {
+	fn known_duration_and_paused_start_are_respected() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("tone.wav");
+		write_test_wav(&path, 0.2);
+		let track_id = TrackId::random();
+
 		let engine = AudioEngine::new_headless();
-		let path = PathBuf::from("this/file/does/not/exist.mp3");
 		engine.send(AudioCommand::LoadAndPlay {
 			path,
-			track_id: TrackId::random(),
+			track_id,
+			paused: true,
+			start_pos: Some(Duration::from_millis(100)),
+			duration: Some(Duration::from_secs(7)),
 		});
+		let snapshot = wait_for(&engine, |s| s.current_track_id.is_some());
+		assert_eq!(
+			snapshot.duration_secs,
+			Some(7.0),
+			"the library duration wins over probing"
+		);
+		assert!(snapshot.is_paused);
+		assert!(!snapshot.is_playing);
+	}
+
+	#[test]
+	fn loading_a_missing_file_reports_an_error_and_a_failed_event() {
+		let engine = AudioEngine::new_headless();
+		let path = PathBuf::from("this/file/does/not/exist.mp3");
+		let track_id = TrackId::random();
+		engine.send(AudioCommand::load(path, track_id));
 		let snapshot = wait_for(&engine, |s| {
 			s.last_error.as_deref().is_some_and(|e| e.contains("exist.mp3"))
 		});
 		assert!(snapshot.last_error.unwrap().contains("exist.mp3"));
 		assert_eq!(snapshot.current_track_id, None);
+		let event = snapshot.finished_track_event.expect("a failed load is announced");
+		assert!(event.failed);
+		assert_eq!(event.track_id, track_id);
 	}
 
 	#[test]
@@ -558,5 +766,47 @@ mod tests {
 		let backend = NullAudioBackend;
 		backend.send(AudioCommand::Play);
 		assert_eq!(backend.snapshot(), AudioSnapshot::default());
+	}
+
+	#[test]
+	fn coalescing_keeps_only_effective_commands() {
+		let (a, b) = (TrackId::random(), TrackId::random());
+		let load = |id| AudioCommand::load(PathBuf::from("x.wav"), id);
+		let seek = |secs| AudioCommand::Seek(Duration::from_secs(secs));
+
+		// Bursts of seeks and volume changes collapse to the last value.
+		assert_eq!(
+			coalesce_commands(vec![
+				AudioCommand::SetVolume(0.1),
+				seek(1),
+				AudioCommand::SetVolume(0.2),
+				seek(2),
+				AudioCommand::SetVolume(0.3),
+			]),
+			vec![seek(2), AudioCommand::SetVolume(0.3)]
+		);
+		// A later load supersedes the transport commands before it, but not the mute state.
+		assert_eq!(
+			coalesce_commands(vec![
+				load(a),
+				seek(5),
+				AudioCommand::SetMuted(true),
+				AudioCommand::Pause,
+				load(b),
+				AudioCommand::Play,
+			]),
+			vec![AudioCommand::SetMuted(true), load(b), AudioCommand::Play]
+		);
+		// A seek separated by a pause is meaningful and stays.
+		assert_eq!(
+			coalesce_commands(vec![seek(1), AudioCommand::Pause, seek(2)]),
+			vec![seek(1), AudioCommand::Pause, seek(2)]
+		);
+		// Nothing after a shutdown is executed.
+		assert_eq!(
+			coalesce_commands(vec![AudioCommand::Play, AudioCommand::Shutdown, load(a)]),
+			vec![AudioCommand::Play, AudioCommand::Shutdown]
+		);
+		assert!(coalesce_commands(Vec::new()).is_empty());
 	}
 }

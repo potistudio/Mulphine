@@ -61,15 +61,50 @@ impl Track {
 
 	/// Returns `true` when `query` (case-insensitive) appears in the title, artist, or album.
 	///
-	/// An empty or whitespace-only query matches every track.
+	/// An empty or whitespace-only query matches every track. When filtering many tracks, prepare
+	/// the query once with [`normalize_query`] and call [`Self::matches_query_lower`] instead.
 	pub fn matches_query(&self, query: &str) -> bool {
-		let query = query.trim().to_lowercase();
-		if query.is_empty() {
-			return true;
-		}
-		[&self.title, &self.artist, &self.album]
-			.iter()
-			.any(|field| field.to_lowercase().contains(&query))
+		self.matches_query_lower(&normalize_query(query))
+	}
+
+	/// Same as [`Self::matches_query`] for a query already prepared with [`normalize_query`].
+	pub fn matches_query_lower(&self, query_lower: &str) -> bool {
+		query_lower.is_empty()
+			|| [&self.title, &self.artist, &self.album]
+				.iter()
+				.any(|field| contains_ignore_case(field, query_lower))
+	}
+}
+
+/// Trims and lowercases a search query for [`Track::matches_query_lower`].
+pub fn normalize_query(query: &str) -> String {
+	query.trim().to_lowercase()
+}
+
+/// Returns `true` when `needle_lower` (already lowercase) appears in `haystack`, ignoring case.
+///
+/// ASCII text is compared without allocating; other text is lowercased first.
+pub fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+	if haystack.is_ascii() && needle_lower.is_ascii() {
+		let (haystack, needle) = (haystack.as_bytes(), needle_lower.as_bytes());
+		needle.len() <= haystack.len()
+			&& haystack
+				.windows(needle.len())
+				.any(|window| window.eq_ignore_ascii_case(needle))
+	} else {
+		haystack.to_lowercase().contains(needle_lower)
+	}
+}
+
+/// Longest track duration accepted from tags or saved files: one week, in seconds.
+pub const MAX_DURATION_SECS: f64 = 604_800.0;
+
+/// Clamps a duration to `0.0..=MAX_DURATION_SECS`. Negative and non-finite values become `0.0`.
+pub fn sanitize_duration_secs(secs: f64) -> f64 {
+	if secs.is_finite() && secs > 0.0 {
+		secs.min(MAX_DURATION_SECS)
+	} else {
+		0.0
 	}
 }
 
@@ -162,31 +197,75 @@ fn cmp_stable_identity(a: &Track, b: &Track) -> Ordering {
 	a.path.cmp(&b.path).then_with(|| a.id.0.cmp(&b.id.0))
 }
 
+/// Lowercased text of a track, computed once per sort instead of once per comparison.
+struct SortKey<'a> {
+	track: &'a Track,
+	title: String,
+	artist: String,
+	album: String,
+}
+
+impl<'a> SortKey<'a> {
+	fn new(track: &'a Track) -> Self {
+		Self {
+			track,
+			title: track.title.to_lowercase(),
+			artist: track.artist.to_lowercase(),
+			album: track.album.to_lowercase(),
+		}
+	}
+}
+
+/// [`cmp_text`] on precomputed lowercase keys.
+fn cmp_keyed(a_lower: &str, a: &str, b_lower: &str, b: &str) -> Ordering {
+	a_lower.cmp(b_lower).then_with(|| a.cmp(b))
+}
+
+/// [`cmp_album_position`] on precomputed keys.
+fn cmp_keyed_album_position(a: &SortKey<'_>, b: &SortKey<'_>) -> Ordering {
+	let (x, y) = (a.track, b.track);
+	let disc = x.disc_number.unwrap_or(1).cmp(&y.disc_number.unwrap_or(1));
+	let number = match (x.track_number, y.track_number) {
+		(Some(p), Some(q)) => p.cmp(&q),
+		(Some(_), None) => Ordering::Less,
+		(None, Some(_)) => Ordering::Greater,
+		(None, None) => Ordering::Equal,
+	};
+	disc.then(number)
+		.then_with(|| cmp_keyed(&a.title, &x.title, &b.title, &y.title))
+}
+
 /// Returns the tracks sorted by `field` in the given `order`.
 ///
 /// Ties are broken by album position and path so that the result is deterministic.
+/// [`SortField::Album`] only reverses the album order for [`SortOrder::Desc`]: tracks inside each
+/// album always keep their natural disc and track number order.
 pub fn sorted_tracks<'a, I>(tracks: I, field: SortField, order: SortOrder) -> Vec<&'a Track>
 where
 	I: IntoIterator<Item = &'a Track>,
 {
-	let mut list: Vec<&Track> = tracks.into_iter().collect();
-	list.sort_by(|a, b| {
+	let apply_order = |ordering: Ordering| match order {
+		SortOrder::Asc => ordering,
+		SortOrder::Desc => ordering.reverse(),
+	};
+	let mut keyed: Vec<SortKey<'a>> = tracks.into_iter().map(SortKey::new).collect();
+	keyed.sort_by(|a, b| {
+		let (x, y) = (a.track, b.track);
 		let primary = match field {
-			SortField::AddedAt => a.added_at.cmp(&b.added_at),
-			SortField::Title => cmp_text(&a.title, &b.title),
-			SortField::Artist => cmp_text(&a.artist, &b.artist).then_with(|| cmp_text(&a.album, &b.album)),
-			SortField::Album => cmp_text(&a.album, &b.album).then_with(|| cmp_album_position(a, b)),
-			SortField::Duration => a.duration_secs.total_cmp(&b.duration_secs),
-		};
-		let primary = match order {
-			SortOrder::Asc => primary,
-			SortOrder::Desc => primary.reverse(),
+			SortField::AddedAt => apply_order(x.added_at.cmp(&y.added_at)),
+			SortField::Title => apply_order(cmp_keyed(&a.title, &x.title, &b.title, &y.title)),
+			SortField::Artist => apply_order(
+				cmp_keyed(&a.artist, &x.artist, &b.artist, &y.artist)
+					.then_with(|| cmp_keyed(&a.album, &x.album, &b.album, &y.album)),
+			),
+			SortField::Album => apply_order(cmp_keyed(&a.album, &x.album, &b.album, &y.album)),
+			SortField::Duration => apply_order(x.duration_secs.total_cmp(&y.duration_secs)),
 		};
 		primary
-			.then_with(|| cmp_album_position(a, b))
-			.then_with(|| cmp_stable_identity(a, b))
+			.then_with(|| cmp_keyed_album_position(a, b))
+			.then_with(|| cmp_stable_identity(x, y))
 	});
-	list
+	keyed.into_iter().map(|key| key.track).collect()
 }
 
 /// Groups tracks into albums keyed by (album title, album artist), compared case-insensitively.
@@ -348,6 +427,33 @@ pub(crate) mod tests {
 	}
 
 	#[test]
+	fn album_sort_descending_keeps_track_order_inside_albums() {
+		let mut first = track("First", "A", "Alpha");
+		first.track_number = Some(1);
+		let mut second = track("Second", "A", "Alpha");
+		second.track_number = Some(2);
+		let mut opener = track("Opener", "B", "Beta");
+		opener.track_number = Some(1);
+		let mut closer = track("Closer", "B", "Beta");
+		closer.track_number = Some(2);
+		let all = [second, closer, first, opener];
+
+		assert_eq!(
+			titles(&sorted_tracks(&all, SortField::Album, SortOrder::Desc)),
+			["Opener", "Closer", "First", "Second"]
+		);
+	}
+
+	#[test]
+	fn durations_are_sanitized() {
+		assert_eq!(sanitize_duration_secs(12.5), 12.5);
+		assert_eq!(sanitize_duration_secs(-1.0), 0.0);
+		assert_eq!(sanitize_duration_secs(f64::NAN), 0.0);
+		assert_eq!(sanitize_duration_secs(f64::INFINITY), 0.0);
+		assert_eq!(sanitize_duration_secs(1e12), MAX_DURATION_SECS);
+	}
+
+	#[test]
 	fn groups_albums_by_title_and_album_artist() {
 		let mut t1 = track("One", "Singer", "Record");
 		t1.track_number = Some(2);
@@ -396,5 +502,11 @@ pub(crate) mod tests {
 		assert!(t.matches_query("ARTIST"));
 		assert!(t.matches_query("   "));
 		assert!(!t.matches_query("missing"));
+		assert!(t.matches_query_lower(&normalize_query("  WORLD ")));
+
+		let japanese = track("夜に駆ける", "YOASOBI", "THE BOOK");
+		assert!(japanese.matches_query("駆け"));
+		assert!(japanese.matches_query("yoasobi"));
+		assert!(!japanese.matches_query("朝"));
 	}
 }

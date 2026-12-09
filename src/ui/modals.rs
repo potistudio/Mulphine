@@ -4,26 +4,33 @@ use std::collections::HashSet;
 
 use dioxus::prelude::*;
 
-use super::app::{Modal, Route, ToastKind, use_ctx};
+use super::app::{MENU_EXIT, MODAL_EXIT, Modal, Route, ToastKind, use_ctx, use_presence};
 use super::icons;
 use super::widgets::Artwork;
-use crate::domain::{PlaylistId, TrackId, format_duration};
+use crate::domain::{ArtworkId, PlaylistId, TrackId, format_duration, normalize_query};
 
-/// Renders the active dialog, if any.
+/// Id of the title element of the open dialog, referenced by `aria-labelledby`.
+const MODAL_TITLE_ID: &str = "mulphine-modal-title";
+
+/// Renders the active dialog, if any, and keeps it on screen while its exit animation plays.
 #[component]
 pub fn ModalHost() -> Element {
 	let ctx = use_ctx();
-	let Some(modal) = ctx.modal.read().clone() else {
+	let (modal, closing) = use_presence(move || ctx.modal.read().clone(), MODAL_EXIT);
+	let Some(modal) = modal else {
 		return rsx! {};
 	};
 	let wide = matches!(modal, Modal::AddSongs(_) | Modal::AddToPlaylist(_));
 
 	rsx! {
-		div { class: "modal-backdrop", onclick: move |_| ctx.close_modal(),
+		div {
+			class: if closing { "modal-backdrop closing" } else { "modal-backdrop" },
+			onclick: move |_| ctx.close_modal(),
 			div {
 				class: if wide { "modal wide" } else { "modal" },
 				role: "dialog",
 				"aria-modal": "true",
+				"aria-labelledby": MODAL_TITLE_ID,
 				onclick: move |event| event.stop_propagation(),
 				{
 					match modal {
@@ -121,7 +128,7 @@ fn PlaylistForm(editing: Option<PlaylistId>, with_track: Option<TrackId>) -> Ele
 
 	rsx! {
 		div { class: "modal-header",
-			h2 { class: "modal-title", "{title}" }
+			h2 { class: "modal-title", id: MODAL_TITLE_ID, "{title}" }
 		}
 		div { class: "modal-body",
 			label { class: "field",
@@ -170,18 +177,20 @@ fn PlaylistForm(editing: Option<PlaylistId>, with_track: Option<TrackId>) -> Ele
 #[component]
 fn DeletePlaylist(id: PlaylistId) -> Element {
 	let ctx = use_ctx();
-	let name = ctx
-		.state
-		.read()
-		.playlists
-		.get(id)
-		.map(|p| p.name.clone())
-		.unwrap_or_default();
+	// Captured once, so the text stays intact while the dialog fades out after the deletion.
+	let name = use_hook(|| {
+		ctx.state
+			.peek()
+			.playlists
+			.get(id)
+			.map(|p| p.name.clone())
+			.unwrap_or_default()
+	});
 	let confirm_name = name.clone();
 	rsx! {
 		div { class: "modal-header",
 			div { class: "modal-icon danger", {icons::trash()} }
-			h2 { class: "modal-title", "プレイリストを削除しますか？" }
+			h2 { class: "modal-title", id: MODAL_TITLE_ID, "プレイリストを削除しますか？" }
 		}
 		div { class: "modal-body",
 			p { class: "modal-text",
@@ -189,10 +198,15 @@ fn DeletePlaylist(id: PlaylistId) -> Element {
 			}
 		}
 		div { class: "modal-footer",
-			button { class: "button secondary", onclick: move |_| ctx.close_modal(), "キャンセル" }
+			// The safe choice gets the initial focus, so Enter does not delete by accident.
+			button {
+				class: "button secondary",
+				onmounted: focus,
+				onclick: move |_| ctx.close_modal(),
+				"キャンセル"
+			}
 			button {
 				class: "button destructive",
-				onmounted: focus,
 				onclick: move |_| {
 					if ctx.update(|s| s.playlists.delete(id)) {
 						ctx.toast(ToastKind::Info, format!("「{confirm_name}」を削除しました"));
@@ -212,17 +226,19 @@ fn DeletePlaylist(id: PlaylistId) -> Element {
 #[component]
 fn RemoveTrack(track_id: TrackId) -> Element {
 	let ctx = use_ctx();
-	let title = ctx
-		.state
-		.read()
-		.tracks
-		.get(&track_id)
-		.map(|t| t.title.clone())
-		.unwrap_or_default();
+	// Captured once, so the text stays intact while the dialog fades out after the removal.
+	let title = use_hook(|| {
+		ctx.state
+			.peek()
+			.tracks
+			.get(&track_id)
+			.map(|t| t.title.clone())
+			.unwrap_or_default()
+	});
 	rsx! {
 		div { class: "modal-header",
 			div { class: "modal-icon danger", {icons::trash()} }
-			h2 { class: "modal-title", "ライブラリから削除しますか？" }
+			h2 { class: "modal-title", id: MODAL_TITLE_ID, "ライブラリから削除しますか？" }
 		}
 		div { class: "modal-body",
 			p { class: "modal-text",
@@ -230,10 +246,15 @@ fn RemoveTrack(track_id: TrackId) -> Element {
 			}
 		}
 		div { class: "modal-footer",
-			button { class: "button secondary", onclick: move |_| ctx.close_modal(), "キャンセル" }
+			// The safe choice gets the initial focus, so Enter does not delete by accident.
+			button {
+				class: "button secondary",
+				onmounted: focus,
+				onclick: move |_| ctx.close_modal(),
+				"キャンセル"
+			}
 			button {
 				class: "button destructive",
-				onmounted: focus,
 				onclick: move |_| {
 					ctx.close_modal();
 					ctx.remove_track(track_id);
@@ -289,7 +310,7 @@ fn AddToPlaylist(track_id: TrackId) -> Element {
 
 	rsx! {
 		div { class: "modal-header",
-			h2 { class: "modal-title", "プレイリストに追加" }
+			h2 { class: "modal-title", id: MODAL_TITLE_ID, "プレイリストに追加" }
 			button {
 				class: "icon-button small",
 				title: "閉じる",
@@ -356,47 +377,64 @@ fn AddToPlaylist(track_id: TrackId) -> Element {
 	}
 }
 
+/// A library track listed in [`AddSongs`].
+#[derive(Clone, Debug, PartialEq)]
+struct SongChoice {
+	id: TrackId,
+	title: String,
+	artist: String,
+	artwork_id: Option<ArtworkId>,
+	duration: String,
+	/// Already in the playlist.
+	member: bool,
+}
+
 /// Picks library tracks to append to a playlist.
 #[component]
 fn AddSongs(id: PlaylistId) -> Element {
 	let ctx = use_ctx();
 	let mut query = use_signal(String::new);
-	let mut selected = use_signal(HashSet::<TrackId>::new);
-	let (name, rows) = {
+	let selected = use_signal(HashSet::<TrackId>::new);
+	// Recomputed only when the library or the query changes, not on every selection change.
+	let listing = use_memo(move || {
 		let state = ctx.state.read();
-		let Some(playlist) = state.playlists.get(id) else {
-			return rsx! {
-				div { class: "modal-body",
-					p { class: "modal-text", "このプレイリストは見つかりません" }
-				}
-			};
-		};
-		let query = query.read();
-		let rows: Vec<_> = state
+		let playlist = state.playlists.get(id)?;
+		let needle = normalize_query(&query.read());
+		let rows: Vec<SongChoice> = state
 			.sorted_library()
 			.into_iter()
-			.filter(|t| t.matches_query(&query))
-			.map(|t| {
-				(
-					t.id,
-					t.title.clone(),
-					t.artist.clone(),
-					t.artwork_id.clone(),
-					format_duration(t.duration_secs),
-					playlist.track_ids.contains(&t.id),
-				)
+			.filter(|t| t.matches_query_lower(&needle))
+			.map(|t| SongChoice {
+				id: t.id,
+				title: t.title.clone(),
+				artist: t.artist.clone(),
+				artwork_id: t.artwork_id.clone(),
+				duration: format_duration(t.duration_secs),
+				member: playlist.track_ids.contains(&t.id),
 			})
 			.collect();
-		(playlist.name.clone(), rows)
+		Some((playlist.name.clone(), rows))
+	});
+	let listing = listing.read();
+	let Some((name, rows)) = listing.as_ref() else {
+		return rsx! {
+			div { class: "modal-body",
+				p { class: "modal-text", "このプレイリストは見つかりません" }
+			}
+		};
 	};
-	let count = selected.read().len();
-	let selectable: Vec<TrackId> = rows.iter().filter(|r| !r.5).map(|r| r.0).collect();
-	let all_selected = !selectable.is_empty() && selectable.iter().all(|t| selected.read().contains(t));
+
+	let chosen = selected.read();
+	let count = chosen.len();
+	let selectable: Vec<TrackId> = rows.iter().filter(|r| !r.member).map(|r| r.id).collect();
+	let all_selected = !selectable.is_empty() && selectable.iter().all(|t| chosen.contains(t));
+	let row_states: Vec<(SongChoice, bool)> = rows.iter().map(|r| (r.clone(), chosen.contains(&r.id))).collect();
+	drop(chosen);
 
 	rsx! {
 		div { class: "modal-header",
 			div {
-				h2 { class: "modal-title", "曲を追加" }
+				h2 { class: "modal-title", id: MODAL_TITLE_ID, "曲を追加" }
 				p { class: "modal-subtitle ellipsis", "「{name}」に追加する曲を選択" }
 			}
 			button {
@@ -413,6 +451,7 @@ fn AddSongs(id: PlaylistId) -> Element {
 				input {
 					r#type: "text",
 					placeholder: "ライブラリを検索",
+					"aria-label": "ライブラリを検索",
 					autocomplete: "off",
 					spellcheck: "false",
 					value: "{query}",
@@ -424,6 +463,7 @@ fn AddSongs(id: PlaylistId) -> Element {
 				class: "text-button",
 				disabled: selectable.is_empty(),
 				onclick: move |_| {
+					let mut selected = selected;
 					let mut set = selected.write();
 					if all_selected {
 						for track_id in &selectable {
@@ -440,35 +480,16 @@ fn AddSongs(id: PlaylistId) -> Element {
 				}
 			}
 		}
-		div { class: "pick-list tall scroll", role: "listbox", "aria-multiselectable": "true",
-			if rows.is_empty() {
+		div {
+			class: "pick-list tall scroll",
+			role: "listbox",
+			"aria-multiselectable": "true",
+			"aria-label": "ライブラリの曲",
+			if row_states.is_empty() {
 				p { class: "modal-hint", "一致する曲はありません" }
 			}
-			for (track_id , title , artist , artwork_id , duration , member) in rows {
-				button {
-					key: "{track_id.0}",
-					class: if member { "pick-item disabled" } else if selected.read().contains(&track_id) { "pick-item selected" } else { "pick-item" },
-					role: "option",
-					disabled: member,
-					"aria-selected": member || selected.read().contains(&track_id),
-					onclick: move |_| {
-						let mut set = selected.write();
-						if !set.remove(&track_id) {
-							set.insert(track_id);
-						}
-					},
-					Artwork { artwork_id, class: "tiny" }
-					span { class: "pick-text",
-						span { class: "pick-label ellipsis", "{title}" }
-						span { class: "pick-sub ellipsis", "{artist}" }
-					}
-					if member {
-						span { class: "pick-meta", "追加済み" }
-					} else {
-						span { class: "pick-meta", "{duration}" }
-					}
-					span { class: "pick-check", {icons::check()} }
-				}
+			for (song , is_selected) in row_states {
+				SongChoiceRow { key: "{song.id.0}", song, is_selected, selected }
 			}
 		}
 		div { class: "modal-footer",
@@ -479,7 +500,7 @@ fn AddSongs(id: PlaylistId) -> Element {
 				onclick: move |_| {
 					let ids: Vec<TrackId> = {
 						let order = ctx.state.peek();
-						let chosen = selected.read();
+						let chosen = selected.peek();
 						order.sorted_library().into_iter().map(|t| t.id).filter(|t| chosen.contains(t)).collect()
 					};
 					let added = ctx.update(|s| s.playlists.add_tracks(id, &ids)).unwrap_or(0);
@@ -498,20 +519,60 @@ fn AddSongs(id: PlaylistId) -> Element {
 	}
 }
 
+/// One selectable row of [`AddSongs`]. Re-renders only when its own selection changes.
+#[component]
+fn SongChoiceRow(song: SongChoice, is_selected: bool, selected: Signal<HashSet<TrackId>>) -> Element {
+	let track_id = song.id;
+	let member = song.member;
+	let class = if member {
+		"pick-item disabled"
+	} else if is_selected {
+		"pick-item selected"
+	} else {
+		"pick-item"
+	};
+	rsx! {
+		button {
+			class,
+			role: "option",
+			disabled: member,
+			"aria-selected": member || is_selected,
+			onclick: move |_| {
+				let mut set = selected.write();
+				if !set.remove(&track_id) {
+					set.insert(track_id);
+				}
+			},
+			Artwork { artwork_id: song.artwork_id, class: "tiny" }
+			span { class: "pick-text",
+				span { class: "pick-label ellipsis", "{song.title}" }
+				span { class: "pick-sub ellipsis", "{song.artist}" }
+			}
+			if member {
+				span { class: "pick-meta", "追加済み" }
+			} else {
+				span { class: "pick-meta", "{song.duration}" }
+			}
+			span { class: "pick-check", {icons::check()} }
+		}
+	}
+}
+
 /// Context menu of a track row.
 #[component]
 pub fn TrackMenuHost() -> Element {
 	let ctx = use_ctx();
-	let Some(menu) = *ctx.menu.read() else {
+	let (menu, closing) = use_presence(move || *ctx.menu.read(), MENU_EXIT);
+	let Some(menu) = menu else {
 		return rsx! {};
 	};
 	let track_id = menu.track_id;
-	// Keep the menu inside the window; CSS clamps it further with `min()`.
+	// Keep the menu inside the window; CSS clamps it further, above the player bar.
 	let style = format!("--menu-x: {}px; --menu-y: {}px;", menu.x.max(8.0), menu.y.max(8.0));
 
 	rsx! {
 		div {
-			class: "menu-layer",
+			class: if closing { "menu-layer closing" } else { "menu-layer" },
 			onclick: move |_| ctx.close_menu(),
 			oncontextmenu: move |event| {
 				event.prevent_default();
@@ -520,6 +581,7 @@ pub fn TrackMenuHost() -> Element {
 			div {
 				class: "context-menu glass",
 				role: "menu",
+				"aria-label": "曲の操作",
 				style,
 				onclick: move |event| event.stop_propagation(),
 				button {
@@ -557,13 +619,14 @@ pub fn TrackMenuHost() -> Element {
 					{icons::playlist()}
 					span { "新規プレイリストに追加…" }
 				}
-				if let Some((playlist_id, index)) = menu.playlist_slot {
+				if let Some(playlist_id) = menu.playlist {
 					button {
 						class: "menu-item",
 						role: "menuitem",
 						onclick: move |_| {
 							ctx.close_menu();
-							ctx.update(|s| s.playlists.remove_track_at(playlist_id, index).is_ok());
+							// Looked up by id: the playlist may have been reordered since the menu opened.
+							ctx.update(|s| s.playlists.remove_track(playlist_id, track_id).is_ok());
 						},
 						{icons::close()}
 						span { "プレイリストから削除" }
@@ -587,22 +650,31 @@ pub fn TrackMenuHost() -> Element {
 pub fn ToastStack() -> Element {
 	let ctx = use_ctx();
 	let toasts = ctx.toasts.read().clone();
+	// Moves aside while the queue drawer covers the right edge.
+	let shifted = (ctx.queue_open)();
 	rsx! {
-		div { class: "toast-stack", role: "status", "aria-live": "polite",
+		div {
+			class: if shifted { "toast-stack shifted" } else { "toast-stack" },
+			role: "status",
+			"aria-live": "polite",
 			for toast in toasts {
 				div {
 					key: "{toast.id}",
-					class: match toast.kind {
-						ToastKind::Success => "toast glass success",
-						ToastKind::Info => "toast glass info",
-						ToastKind::Error => "toast glass error",
-					},
+					class: format!(
+						"toast glass {}{}",
+						match toast.kind {
+							ToastKind::Success => "success",
+							ToastKind::Info => "info",
+							ToastKind::Error => "error",
+						},
+						if toast.leaving { " leaving" } else { "" },
+					),
 					span { class: "toast-icon",
 						{
 							match toast.kind {
 								ToastKind::Success => icons::check(),
 								ToastKind::Info => icons::music_note(),
-								ToastKind::Error => icons::close(),
+								ToastKind::Error => icons::alert_circle(),
 							}
 						}
 					}
