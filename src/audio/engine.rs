@@ -767,6 +767,34 @@ mod tests {
 	}
 
 	#[test]
+	fn stop_clears_the_finished_event_in_the_snapshot() {
+		let snapshot = Arc::new(Mutex::new(AudioSnapshot::default()));
+		let mut worker = Worker::new(false, Arc::clone(&snapshot));
+		let track_id = TrackId::random();
+		worker.handle(AudioCommand::load(PathBuf::from("missing/track.mp3"), track_id));
+		worker.publish();
+		let published = lock(&snapshot).clone();
+		assert_eq!(
+			published.finished_track_event,
+			Some(TrackFinished {
+				track_id,
+				playback_id: 1,
+				failed: true,
+			})
+		);
+
+		worker.handle(AudioCommand::Stop);
+		worker.publish();
+		let published = lock(&snapshot).clone();
+		assert_eq!(
+			published.finished_track_event, None,
+			"nothing is loaded after a stop, so a pending end event no longer applies"
+		);
+		assert_eq!(published.current_track_id, None);
+		assert!(!published.is_playing && !published.is_paused);
+	}
+
+	#[test]
 	fn clones_share_the_worker_and_drop_cleanly() {
 		let engine = AudioEngine::new_headless();
 		let clone = engine.clone();

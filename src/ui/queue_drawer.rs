@@ -399,6 +399,34 @@ mod tests {
 	use crate::domain::track::tests::track;
 
 	#[test]
+	fn entries_truncate_at_the_list_limit_keeping_indices_and_occurrences() {
+		let a = track("A", "x", "y");
+		let b = track("B", "x", "y");
+		let tracks = HashMap::from([(a.id, a.clone()), (b.id, b.clone())]);
+		let ids: Vec<TrackId> = (0..LIST_LIMIT + 7)
+			.map(|index| if index % 2 == 0 { a.id } else { b.id })
+			.collect();
+
+		let list = entries(&ids, &tracks, 0..ids.len(), LIST_LIMIT);
+		assert_eq!(list.len(), LIST_LIMIT, "the list is cut off at the limit");
+		let indices: Vec<usize> = list.iter().map(|e| e.index).collect();
+		assert_eq!(
+			indices,
+			(0..LIST_LIMIT).collect::<Vec<usize>>(),
+			"indices are not renumbered"
+		);
+		// Every second entry holds the same track, so its counter keeps rising inside the cut.
+		assert_eq!(list[0].occurrence, 0);
+		assert_eq!(list[1].occurrence, 0);
+		assert_eq!(list[2].occurrence, 1);
+		assert_eq!(list[LIST_LIMIT - 1].occurrence, (LIST_LIMIT - 1) / 2);
+		assert_eq!(list[LIST_LIMIT - 1].track_id, b.id);
+
+		// A limit of zero renders nothing but still needs no special casing.
+		assert!(entries(&ids, &tracks, 0..ids.len(), 0).is_empty());
+	}
+
+	#[test]
 	fn entries_keep_original_indices_and_count_repeats() {
 		let a = track("A", "x", "y");
 		let b = track("B", "x", "y");

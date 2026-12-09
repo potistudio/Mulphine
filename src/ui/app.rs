@@ -622,6 +622,19 @@ impl Ctx {
 		}
 	}
 
+	/// Commits a volume step that is still waiting for its debounce.
+	///
+	/// Used when the window closes: a shortcut pressed within [`VOLUME_COMMIT_DELAY`] of closing
+	/// must still reach the state (and the queued save) instead of being dropped with the timer.
+	pub fn flush_pending_volume(self) {
+		let Some(volume) = *self.pending_volume.peek() else {
+			return;
+		};
+		self.commit_volume(volume);
+		let mut pending = self.pending_volume;
+		pending.set(None);
+	}
+
 	// ----- Track actions -----
 
 	pub fn play_next(self, track_id: TrackId) {
@@ -1119,11 +1132,15 @@ pub fn App() -> Element {
 				..
 			} | Event::LoopDestroyed
 		);
-		if closing {
-			if let Some(queue) = &save_queue {
-				// Nothing more can be reported while the window closes.
-				let _ = queue.flush();
-			}
+		if !closing {
+			return;
+		}
+		// A volume shortcut is committed after a short delay; without this the final value of a
+		// press shortly before closing would never reach the state or the queued save.
+		ctx.flush_pending_volume();
+		if let Some(queue) = &save_queue {
+			// Nothing more can be reported while the window closes.
+			let _ = queue.flush();
 		}
 	});
 

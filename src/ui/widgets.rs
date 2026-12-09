@@ -275,6 +275,11 @@ pub fn drop_edge(from: usize, over: usize) -> Option<DropEdge> {
 	}
 }
 
+/// The move a drop performs, or `None` when no row is dragged or it lands on itself.
+fn drop_move(from: Option<usize>, to: usize) -> Option<(usize, usize)> {
+	from.filter(|&from| from != to).map(|from| (from, to))
+}
+
 impl DragState {
 	/// Starts dragging the row at `index`.
 	pub fn start(mut self, index: usize) {
@@ -309,7 +314,7 @@ impl DragState {
 	pub fn finish(mut self, to: usize) -> Option<(usize, usize)> {
 		let from = self.from.take();
 		self.over.set(None);
-		from.filter(|&from| from != to).map(|from| (from, to))
+		drop_move(from, to)
 	}
 
 	pub fn cancel(mut self) {
@@ -622,6 +627,14 @@ mod tests {
 		assert_eq!(drop_edge(2, 2), None);
 		assert_eq!(DropEdge::Top.class(), " drop-before");
 		assert_eq!(DropEdge::Bottom.class(), " drop-after");
+	}
+
+	#[test]
+	fn drops_only_move_a_row_that_changes_place() {
+		assert_eq!(drop_move(None, 2), None, "no drag in progress");
+		assert_eq!(drop_move(Some(2), 2), None, "dropping on itself moves nothing");
+		assert_eq!(drop_move(Some(0), 4), Some((0, 4)));
+		assert_eq!(drop_move(Some(4), 0), Some((4, 0)));
 	}
 
 	#[test]

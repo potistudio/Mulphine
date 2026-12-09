@@ -263,7 +263,7 @@ pub fn load_state_from(path: &Path) -> LoadOutcome<PersistedState> {
 		return LoadOutcome {
 			value: PersistedState::default(),
 			warning: Some(format!(
-				"{} は新しいバージョンの Mulphine で保存されたため、初期状態で起動します。{backup_note}",
+				"{} は新しいバージョンの Mulphine で保存されたため、初期状態で起動します{backup_note}",
 				path.display()
 			)),
 		};

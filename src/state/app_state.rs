@@ -726,6 +726,34 @@ mod tests {
 	}
 
 	#[test]
+	fn needs_normalization_skips_clean_absolute_paths() {
+		let dir = tempfile::tempdir().unwrap();
+		let clean = dir.path().join("music").join("song.mp3");
+		assert!(clean.is_absolute());
+		assert!(
+			!needs_normalization(&clean),
+			"a clean absolute path must not cost a file system call"
+		);
+	}
+
+	#[test]
+	fn needs_normalization_detects_relative_and_dotted_paths() {
+		let dir = tempfile::tempdir().unwrap();
+		assert!(
+			needs_normalization(Path::new("song.mp3")),
+			"relative paths are resolved"
+		);
+		assert!(needs_normalization(&dir.path().join(".").join("song.mp3")));
+		assert!(needs_normalization(&dir.path().join("sub").join("..").join("song.mp3")));
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn needs_normalization_detects_a_verbatim_prefix() {
+		assert!(needs_normalization(Path::new(r"\\?\C:\music\song.mp3")));
+	}
+
+	#[test]
 	fn remove_track_cleans_playlists_queue_and_artwork() {
 		let (mut state, backend, ids) = setup(3);
 		let artwork_id = ArtworkId("art".to_owned());
@@ -1007,6 +1035,42 @@ mod tests {
 		assert!(!state.is_playing);
 		assert_eq!(backend.take().last(), Some(&AudioCommand::Stop));
 		assert!(!failed(&mut state, ids[2], 3), "the same event is handled once");
+	}
+
+	#[test]
+	fn load_failure_cap_counts_reachable_queue_tracks_not_the_library() {
+		// Five library tracks, but the queue holds a single entry: playback must stop after that
+		// entry failed instead of walking through the rest of the library.
+		let (mut state, backend, ids) = setup(5);
+		state.add_to_queue(ids[0]);
+		backend.take();
+		assert!(state.is_playing);
+
+		assert!(failed(&mut state, ids[0], 1));
+		assert!(!state.is_playing, "the only reachable track failed, so playback stops");
+		assert_eq!(backend.take(), vec![AudioCommand::Stop]);
+
+		// Nothing is loaded any more, so the same event is ignored rather than retried.
+		assert!(!failed(&mut state, ids[0], 1));
+		assert!(backend.take().is_empty());
+	}
+
+	#[test]
+	fn load_failure_cap_bounds_repeat_all_loops_over_one_broken_track() {
+		let (mut state, backend, ids) = setup(5);
+		assert_eq!(state.cycle_repeat(), RepeatMode::All);
+		state.play_tracks(&ids[..1], 0);
+		backend.take();
+
+		// Repeat all restarts the one-track context once; the cap stops the loop long before it
+		// could try every track of the five-track library.
+		assert!(failed(&mut state, ids[0], 1));
+		assert!(state.is_playing, "the context restarts once");
+		assert!(backend.take().iter().any(loaded(ids[0])));
+
+		assert!(failed(&mut state, ids[0], 2));
+		assert!(!state.is_playing);
+		assert_eq!(backend.take(), vec![AudioCommand::Stop]);
 	}
 
 	#[test]
