@@ -2,14 +2,10 @@
 name = "mulphine"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88.0"
+rust-version = "1.92.0"
 description = "A beautiful and smart music player. (supports Windows, macOS, Linux, Android, and iOS)"
 license = "MIT"
 publish = false
-
-[lints.clippy]
-# Since Rust 1.88 this lint suggests let chains, which this code base does not use.
-collapsible_if = "allow"
 
 [profile.dev]
 debug = false

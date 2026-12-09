@@ -1006,10 +1006,8 @@ async fn run_playback_poller(ctx: Ctx, engine: AudioEngine) {
 			if ctx.mutate(|s| s.handle_audio_tick(&snapshot)) {
 				ctx.save();
 			}
-			if error_changed {
-				if let Some(error) = snapshot.last_error.clone() {
-					ctx.toast(ToastKind::Error, error);
-				}
+			if error_changed && let Some(error) = snapshot.last_error.clone() {
+				ctx.toast(ToastKind::Error, error);
 			}
 		}
 
