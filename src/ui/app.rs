@@ -289,6 +289,15 @@ pub fn use_presence<T: Clone + PartialEq + 'static>(
 }
 
 impl Ctx {
+	/// Spawns a task owned by the [`App`] scope, which also owns every value in the context.
+	///
+	/// The task outlives the component that started it, unlike `spawn`. Unlike `spawn_forever`,
+	/// which runs the task in the root scope above `App`, it never uses the context's values
+	/// outside the scope that owns them.
+	fn spawn_in_app(fut: impl Future<Output = ()> + 'static) {
+		dioxus::core::Runtime::current().spawn(ScopeId::APP, fut);
+	}
+
 	// ----- State and persistence -----
 
 	/// Mutates the state without saving it (for transient changes such as play/pause).
@@ -606,7 +615,7 @@ impl Ctx {
 			*value = value.wrapping_add(1);
 			*value
 		};
-		dioxus::core::spawn_forever(async move {
+		Self::spawn_in_app(async move {
 			tokio::time::sleep(VOLUME_COMMIT_DELAY).await;
 			// A later step rescheduled the commit.
 			if *seq.peek() == token {
@@ -691,7 +700,7 @@ impl Ctx {
 			return;
 		}
 		busy.set(true);
-		dioxus::core::spawn_forever(async move {
+		Self::spawn_in_app(async move {
 			if let Some(paths) = pick.await {
 				self.import_paths(paths).await;
 			}
