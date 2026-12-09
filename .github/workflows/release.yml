@@ -92,7 +92,16 @@ jobs:
         shell: bash
         run: cargo test --release --locked --target ${{ matrix.target }}
 
+      # macOS binaries are merged into one universal app by the bundle-macos job.
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'macOS'
+        with:
+          name: macos-bin-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/mulphine
+          if-no-files-found: error
+
       - name: Package
+        if: runner.os != 'macOS'
         id: package
         shell: bash
         run: |
@@ -111,14 +120,42 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@v7
+        if: runner.os != 'macOS'
         with:
-          name: ${{ matrix.target }}
+          name: release-${{ matrix.target }}
           path: ${{ steps.package.outputs.asset }}
+          if-no-files-found: error
+
+  bundle-macos:
+    name: Bundle macOS app
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: macos-bin-*
+          path: bin
+
+      - name: Bundle
+        id: bundle
+        shell: bash
+        run: |
+          dmg="dist/mulphine-${GITHUB_REF_NAME}-macos-universal.dmg"
+          scripts/bundle-macos.sh "${GITHUB_REF_NAME#v}" "${dmg}" bin/macos-bin-*/mulphine
+          echo "asset=${dmg}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-macos-universal
+          path: ${{ steps.bundle.outputs.asset }}
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, bundle-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -126,6 +163,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: release-*
           path: dist
           merge-multiple: true
 
