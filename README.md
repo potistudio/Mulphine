@@ -61,8 +61,10 @@ Mulphine は、Apple Music に着想を得たシンプルで美しい音楽プ�
 | macOS（Apple シリコン / Intel 共通） | `mulphine-<バージョン>-macos-universal.dmg` |
 | Windows（x64） | `mulphine-<バージョン>-x86_64-pc-windows-msvc.zip` |
 | Windows（ARM） | `mulphine-<バージョン>-aarch64-pc-windows-msvc.zip` |
-| Linux（x64） | `mulphine-<バージョン>-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux（ARM） | `mulphine-<バージョン>-aarch64-unknown-linux-gnu.tar.gz` |
+| Ubuntu / Debian（x64） | `mulphine-<バージョン>-x86_64-unknown-linux-gnu.deb` |
+| Ubuntu / Debian（ARM） | `mulphine-<バージョン>-aarch64-unknown-linux-gnu.deb` |
+| その他の Linux（x64） | `mulphine-<バージョン>-x86_64-unknown-linux-gnu.tar.gz` |
+| その他の Linux（ARM） | `mulphine-<バージョン>-aarch64-unknown-linux-gnu.tar.gz` |
 
 ### macOS
 
@@ -90,6 +92,31 @@ xattr -dr com.apple.quarantine /Applications/Mulphine.app
 ```
 
 </details>
+
+### Linux
+
+Ubuntu 22.04 / Debian 12 以降など、glibc 2.35 以降の環境で動作します。
+
+**Ubuntu / Debian**
+
+ダウンロードした `.deb` をダブルクリックし、ソフトウェアのインストール画面で「インストール」を押します。必要なライブラリも自動でインストールされ、アプリケーション一覧に Mulphine が追加されます。
+
+ダブルクリックで開けない場合は、ターミナルで次のコマンドを実行します。
+
+```sh
+sudo apt install ./mulphine-<バージョン>-x86_64-unknown-linux-gnu.deb
+```
+
+**その他のディストリビューション**
+
+`.tar.gz` を展開し、中の `mulphine` を実行します。起動しない場合は、次のライブラリをインストールしてください。
+
+```sh
+# Fedora
+sudo dnf install webkit2gtk4.1 libxdo
+# Arch Linux
+sudo pacman -S webkit2gtk-4.1 xdotool
+```
 
 ## 開発
 
