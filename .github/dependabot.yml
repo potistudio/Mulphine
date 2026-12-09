@@ -1,0 +1,13 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # Dependabot classifies Cargo updates with Cargo's semver rules, so a 0.x minor bump
+    # (e.g. dioxus 0.7 -> 0.8) counts as major and still gets its own pull request.
+    groups:
+      cargo-minor-patch:
+        update-types:
+          - minor
+          - patch
