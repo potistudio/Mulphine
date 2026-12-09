@@ -73,10 +73,6 @@ jobs:
           rustup toolchain install
           rustup target add ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
       - name: Build
         shell: bash
         run: cargo build --release --locked --target ${{ matrix.target }}
