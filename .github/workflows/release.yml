@@ -18,11 +18,24 @@ env:
 
 jobs:
   verify-tag:
-    name: Verify tag matches Cargo.toml
+    name: Verify tag
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The full history is needed to check that the tagged commit is on master.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Only commits that reached master have passed CI, so refuse to release anything else.
+      - name: Check that the tagged commit is on master
+        run: |
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/master; then
+            echo "::error::Tag ${GITHUB_REF_NAME} points to ${GITHUB_SHA}, which is not on master"
+            exit 1
+          fi
+
       - name: Compare tag with package version
         shell: bash
         env:
@@ -49,7 +62,8 @@ jobs:
             os: windows-latest
             test: true
           - target: aarch64-pc-windows-msvc
-            os: windows-latest
+            os: windows-11-arm
+            test: true
           - target: x86_64-apple-darwin
             os: macos-latest
           - target: aarch64-apple-darwin
@@ -63,6 +77,8 @@ jobs:
             test: true
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -122,11 +138,16 @@ jobs:
         if: runner.os == 'Linux'
         run: readelf -d target/${{ matrix.target }}/release/mulphine | grep NEEDED
 
+      # Installs a prebuilt binary where one exists instead of compiling cargo-deb from source.
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        if: runner.os == 'Linux'
+        with:
+          tool: cargo-deb@3.8.0
+
       - name: Package .deb
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          cargo install cargo-deb --version 3.8.0 --locked
           # The release profile already strips the binary.
           cargo deb --no-build --no-strip --target ${{ matrix.target }} \
             --output "dist/mulphine-${GITHUB_REF_NAME}-${{ matrix.target }}.deb"
@@ -148,6 +169,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@v8
         with:
@@ -175,6 +198,9 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: write
+      # Needed to sign and store the build provenance attestation.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -185,6 +211,11 @@ jobs:
       - name: Generate checksums
         working-directory: dist
         run: sha256sum -- * > SHA256SUMS.txt
+
+      # Lets users check with `gh attestation verify` that an asset was built by this workflow.
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: dist/SHA256SUMS.txt
 
       - name: Create release
         env:

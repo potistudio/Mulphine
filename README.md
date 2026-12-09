@@ -66,6 +66,12 @@ Mulphine は、Apple Music に着想を得たシンプルで美しい音楽プ�
 | その他の Linux（x64） | `mulphine-<バージョン>-x86_64-unknown-linux-gnu.tar.gz` |
 | その他の Linux（ARM） | `mulphine-<バージョン>-aarch64-unknown-linux-gnu.tar.gz` |
 
+ダウンロードしたファイルがこのリポジトリの Release ワークフローでビルドされたものかどうかは、[GitHub CLI](https://cli.github.com/) で確認できます。
+
+```sh
+gh attestation verify <ダウンロードしたファイル> --repo potistudio/Mulphine
+```
+
 ### macOS
 
 1. ダウンロードした `.dmg` を開き、`Mulphine` を「アプリケーション」フォルダへドラッグします。
