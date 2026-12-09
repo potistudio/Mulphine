@@ -427,7 +427,7 @@ mod tests {
 		artworks.insert(
 			ArtworkId("abc".to_owned()),
 			ArtworkAsset {
-				data_uri: "data:image/png;base64,AAAA".to_owned(),
+				data_uri: "data:image/png;base64,AAAA".into(),
 				accent_rgb: [1, 2, 3],
 			},
 		);
@@ -546,7 +546,7 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let state = sample_state(dir.path());
 		let asset = ArtworkAsset {
-			data_uri: String::new(),
+			data_uri: "".into(),
 			accent_rgb: [0, 0, 0],
 		};
 		let mut artworks = HashMap::from([
@@ -563,7 +563,7 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let state = sample_state(dir.path());
 		let asset = ArtworkAsset {
-			data_uri: String::new(),
+			data_uri: "".into(),
 			accent_rgb: [1, 2, 3],
 		};
 

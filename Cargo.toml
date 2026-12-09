@@ -2,7 +2,7 @@
 name = "mulphine"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85.0"
+rust-version = "1.88.0"
 description = "A beautiful and smart music player. (supports Windows, macOS, Linux, Android, and iOS)"
 license = "MIT"
 publish = false
@@ -16,11 +16,15 @@ walkdir = "2.5"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 base64 = "0.22"
 directories = "6.0"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 uuid = { version = "1.16", features = ["v4", "serde"] }
 rand = "0.9"
 tokio = { version = "1.44", features = ["sync", "time", "rt-multi-thread", "macros"] }
+
+[lints.clippy]
+# Since Rust 1.88 this lint suggests let chains, which this code base does not use.
+collapsible_if = "allow"
 
 [dev-dependencies]
 tempfile = "3"

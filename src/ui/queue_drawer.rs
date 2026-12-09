@@ -292,18 +292,49 @@ fn QueueItem(
 	};
 	let play_label = format!("「{}」を再生", entry.title);
 
+	// The whole entry (including the action buttons) is the drag source and drop target, so there
+	// is no dead zone; only the body is the play button.
 	rsx! {
 		div {
 			class,
 			role: "listitem",
+			draggable: if drag.is_some() { "true" } else { "false" },
+			"data-dnd": drag.is_some(),
+			"data-dnd-group": section.dnd_group(),
+			ondragstart: move |_| {
+				if let Some(drag) = drag {
+					drag.start(index);
+				}
+			},
+			ondragover: move |event| {
+				if let Some(drag) = drag {
+					event.prevent_default();
+					drag.enter(index);
+				}
+			},
+			ondragleave: move |_| {
+				if let Some(drag) = drag {
+					drag.leave(index);
+				}
+			},
+			ondrop: move |event| {
+				if let Some(drag) = drag {
+					event.prevent_default();
+					if let Some((from, to)) = drag.finish(index) {
+						move_item(from, to);
+					}
+				}
+			},
+			ondragend: move |_| {
+				if let Some(drag) = drag {
+					drag.cancel();
+				}
+			},
 			div {
 				class: "queue-item-body",
 				role: "button",
 				tabindex: "0",
 				"aria-label": play_label,
-				draggable: if drag.is_some() { "true" } else { "false" },
-				"data-dnd": drag.is_some(),
-				"data-dnd-group": section.dnd_group(),
 				onclick: move |_| {
 					match section {
 						Section::Manual => ctx.update(|s| s.jump_to_up_next(index)),
@@ -311,35 +342,6 @@ fn QueueItem(
 						Section::History => ctx.update(|s| s.jump_to_history(index)),
 					}
 					ctx.sync_position();
-				},
-				ondragstart: move |_| {
-					if let Some(drag) = drag {
-						drag.start(index);
-					}
-				},
-				ondragover: move |event| {
-					if let Some(drag) = drag {
-						event.prevent_default();
-						drag.enter(index);
-					}
-				},
-				ondragleave: move |_| {
-					if let Some(drag) = drag {
-						drag.leave(index);
-					}
-				},
-				ondrop: move |event| {
-					if let Some(drag) = drag {
-						event.prevent_default();
-						if let Some((from, to)) = drag.finish(index) {
-							move_item(from, to);
-						}
-					}
-				},
-				ondragend: move |_| {
-					if let Some(drag) = drag {
-						drag.cancel();
-					}
 				},
 				if drag.is_some() {
 					span { class: "queue-grip", title: "ドラッグして並べ替え", "aria-hidden": "true", {icons::grip()} }

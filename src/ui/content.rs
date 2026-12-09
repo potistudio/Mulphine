@@ -1,13 +1,15 @@
 //! Main content area: library pages, detail pages, search results, and empty states.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use dioxus::prelude::*;
 
 use super::app::{Modal, Route, use_ctx};
 use super::icons;
 use super::widgets::{
-	Artwork, PlaylistSlot, RowLead, TrackListHeader, TrackRow, album_key, artist_key, summary_line, use_drag_state,
+	Artwork, PlaylistSlot, RowLead, TrackListHeader, TrackRow, TrackRows, album_key, artist_key, summary_line,
+	use_drag_state, use_playback_marker,
 };
 use crate::domain::{
 	AlbumSummary, ArtistSummary, ArtworkId, PlaylistId, SortField, SortOrder, Track, TrackId, contains_ignore_case,
@@ -25,6 +27,8 @@ const SORT_OPTIONS: [(SortField, &str); 5] = [
 
 /// Maximum number of albums shown in search results.
 const SEARCH_ALBUM_LIMIT: usize = 12;
+/// Pause in typing after which the search results are refreshed.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 
 /// The scrollable content area. Changing page remounts it, which replays the enter transition
 /// and resets the scroll position, unless the page was reached through a back link.
@@ -57,7 +61,7 @@ pub fn Content() -> Element {
 			},
 			div { class: "view",
 				if !query.is_empty() {
-					SearchResults { query }
+					SearchResults {}
 				} else if library_empty() && !matches!(route, Route::PlaylistDetail(_)) {
 					EmptyLibrary {}
 				} else {
@@ -132,33 +136,31 @@ fn BackLink(label: String, to: Route) -> Element {
 }
 
 /// Rows of a plain (non-reorderable) track list that plays `tracks` as its context.
+///
+/// Re-renders only when the list itself or the current track changes; the rows share the tracks
+/// instead of copying them.
 #[component]
 fn TrackList(
-	tracks: Vec<Track>,
+	tracks: TrackRows,
 	#[props(default = true)] show_album: bool,
 	#[props(default)] numbered: bool,
 ) -> Element {
 	let ctx = use_ctx();
-	let (current, playing) = {
-		let state = ctx.state.read();
-		(state.queue.current, state.is_playing)
-	};
-	let ids: Rc<Vec<TrackId>> = Rc::new(tracks.iter().map(|t| t.id).collect());
+	let marker = use_playback_marker();
+	let (current, playing) = marker();
+	let ids = use_memo(use_reactive!(|tracks| Rc::new(tracks.ids())));
 	rsx! {
 		div { class: "track-table", role: "table",
 			TrackListHeader { show_album }
-			for (index , track) in tracks.into_iter().enumerate() {
+			for (index , track) in tracks.iter().enumerate() {
 				TrackRow {
 					key: "{track.id.0}",
 					lead: if numbered { RowLead::Number(track.track_number.map_or(index + 1, |n| n as usize)) } else { RowLead::Artwork },
 					show_album,
 					is_current: current == Some(track.id),
 					is_playing: playing && current == Some(track.id),
-					on_play: {
-						let ids = Rc::clone(&ids);
-						move |_| ctx.play_list(&ids, index)
-					},
-					track,
+					on_play: move |_| ctx.play_list(&ids.read(), index),
+					track: Rc::clone(track),
 				}
 			}
 		}
@@ -169,14 +171,20 @@ fn TrackList(
 #[component]
 fn AllSongs() -> Element {
 	let ctx = use_ctx();
-	let (tracks, sort_field, sort_order) = {
+	let sort = use_memo(move || {
 		let state = ctx.state.read();
-		let tracks: Vec<Track> = state.sorted_library().into_iter().cloned().collect();
-		(tracks, state.sort_field, state.sort_order)
-	};
-	let total: f64 = tracks.iter().map(|t| t.duration_secs.max(0.0)).sum();
-	let summary = summary_line(tracks.len(), total);
-	let ids: Vec<TrackId> = tracks.iter().map(|t| t.id).collect();
+		(state.sort_field, state.sort_order)
+	});
+	let (sort_field, sort_order) = sort();
+	// The sorted list is shared by the whole app and rebuilt only when the library or the sort
+	// settings change, so playback, queue, and volume changes never sort or copy it again.
+	let tracks = (ctx.library)();
+	let summary = use_memo(move || {
+		let tracks = ctx.library.read();
+		let total: f64 = tracks.iter().map(|t| t.duration_secs.max(0.0)).sum();
+		summary_line(tracks.len(), total)
+	});
+	let ids = tracks.ids();
 
 	rsx! {
 		header { class: "page-header",
@@ -213,33 +221,38 @@ fn AllSongs() -> Element {
 }
 
 /// Album card in a grid.
+///
+/// The link to the album and the play button are siblings, so neither interactive element is
+/// nested inside the other.
 #[component]
 fn AlbumCard(album: AlbumSummary) -> Element {
 	let ctx = use_ctx();
 	let route = Route::AlbumDetail(album_key(&album.title, &album.artist));
 	let ids = album.track_ids.clone();
 	rsx! {
-		div {
-			class: "album-card",
-			role: "button",
-			tabindex: "0",
-			title: "{album.title}",
-			onclick: move |_| ctx.navigate(route.clone()),
-			div { class: "album-cover",
-				Artwork { artwork_id: album.artwork_id.clone(), class: "cover" }
+		div { class: "album-card",
+			div {
+				class: "album-link",
+				role: "button",
+				tabindex: "0",
+				title: "{album.title}",
+				"aria-label": "{album.title}（{album.artist}）",
+				onclick: move |_| ctx.navigate(route.clone()),
+				div { class: "album-cover",
+					Artwork { artwork_id: album.artwork_id.clone(), class: "cover" }
+				}
+				div { class: "card-title ellipsis", "{album.title}" }
+				div { class: "card-subtitle ellipsis", "{album.artist}" }
+			}
+			div { class: "album-cover-actions",
 				button {
 					class: "cover-play",
 					title: "再生",
 					"aria-label": "{album.title}を再生",
-					onclick: move |event| {
-						event.stop_propagation();
-						ctx.play_all(&ids);
-					},
+					onclick: move |_| ctx.play_all(&ids),
 					{icons::play()}
 				}
 			}
-			div { class: "card-title ellipsis", "{album.title}" }
-			div { class: "card-subtitle ellipsis", "{album.artist}" }
 		}
 	}
 }
@@ -248,7 +261,7 @@ fn AlbumCard(album: AlbumSummary) -> Element {
 #[component]
 fn Albums() -> Element {
 	let ctx = use_ctx();
-	let albums = use_memo(move || ctx.state.read().albums());
+	let albums = ctx.albums;
 	let count = albums.read().len();
 	rsx! {
 		header { class: "page-header",
@@ -258,33 +271,38 @@ fn Albums() -> Element {
 			}
 		}
 		div { class: "card-grid",
-			for album in albums() {
+			for album in albums.read().iter().cloned() {
 				AlbumCard { key: "{album_key(&album.title, &album.artist)}", album }
 			}
 		}
 	}
 }
 
+/// Looks up `ids` in the library. Tracks never change once imported, so reading the state
+/// without subscribing is enough: the caller re-renders through the library memos.
+fn library_tracks(ctx: super::app::Ctx, ids: &[TrackId]) -> Vec<Rc<Track>> {
+	let state = ctx.state.peek();
+	ids.iter()
+		.filter_map(|id| state.tracks.get(id))
+		.map(|t| Rc::new(t.clone()))
+		.collect()
+}
+
 /// One album with its track list.
 #[component]
 fn AlbumDetail(album: String) -> Element {
 	let ctx = use_ctx();
-	let found = {
-		let state = ctx.state.read();
-		state
-			.albums()
-			.into_iter()
+	let found = use_memo(use_reactive!(|album| {
+		ctx.albums
+			.read()
+			.iter()
 			.find(|a| album_key(&a.title, &a.artist) == album)
 			.map(|summary| {
-				let tracks: Vec<Track> = summary
-					.track_ids
-					.iter()
-					.filter_map(|id| state.tracks.get(id))
-					.cloned()
-					.collect();
-				(summary, tracks)
+				let tracks = TrackRows::new(library_tracks(ctx, &summary.track_ids));
+				(summary.clone(), tracks)
 			})
-	};
+	}));
+	let found = found();
 	let Some((summary, tracks)) = found else {
 		return rsx! {
 			NotFound { message: "このアルバムはライブラリにありません", back: Route::Albums, back_label: "アルバム" }
@@ -341,7 +359,7 @@ fn ArtistCard(artist: ArtistSummary) -> Element {
 #[component]
 fn Artists() -> Element {
 	let ctx = use_ctx();
-	let artists = use_memo(move || ctx.state.read().artists());
+	let artists = ctx.artists;
 	let count = artists.read().len();
 	rsx! {
 		header { class: "page-header",
@@ -351,7 +369,7 @@ fn Artists() -> Element {
 			}
 		}
 		div { class: "card-grid artists",
-			for artist in artists() {
+			for artist in artists.read().iter().cloned() {
 				ArtistCard { key: "{artist_key(&artist.name)}", artist }
 			}
 		}
@@ -364,7 +382,7 @@ struct AlbumGroup {
 	title: String,
 	artwork_id: Option<ArtworkId>,
 	route: Route,
-	tracks: Vec<Track>,
+	tracks: Vec<Rc<Track>>,
 	/// Position of the first track in the artist's play order.
 	offset: usize,
 }
@@ -373,23 +391,19 @@ struct AlbumGroup {
 #[component]
 fn ArtistDetail(artist: String) -> Element {
 	let ctx = use_ctx();
-	let found = {
-		let state = ctx.state.read();
-		state
-			.artists()
-			.into_iter()
+	let marker = use_playback_marker();
+	let (current, playing) = marker();
+	let found = use_memo(use_reactive!(|artist| {
+		ctx.artists
+			.read()
+			.iter()
 			.find(|a| artist_key(&a.name) == artist)
 			.map(|summary| {
-				let tracks: Vec<Track> = summary
-					.track_ids
-					.iter()
-					.filter_map(|id| state.tracks.get(id))
-					.cloned()
-					.collect();
-				(summary, tracks, state.queue.current, state.is_playing)
+				let tracks = TrackRows::new(library_tracks(ctx, &summary.track_ids));
+				(summary.clone(), tracks)
 			})
-	};
-	let Some((summary, tracks, current, playing)) = found else {
+	}));
+	let Some((summary, tracks)) = found() else {
 		return rsx! {
 			NotFound { message: "このアーティストはライブラリにありません", back: Route::Artists, back_label: "アーティスト" }
 		};
@@ -403,13 +417,13 @@ fn ArtistDetail(artist: String) -> Element {
 				if group.artwork_id.is_none() {
 					group.artwork_id.clone_from(&track.artwork_id);
 				}
-				group.tracks.push(track.clone());
+				group.tracks.push(Rc::clone(track));
 			}
 			_ => groups.push(AlbumGroup {
 				title: track.album.clone(),
 				artwork_id: track.artwork_id.clone(),
 				route: Route::AlbumDetail(key),
-				tracks: vec![track.clone()],
+				tracks: vec![Rc::clone(track)],
 				offset: index,
 			}),
 		}
@@ -461,7 +475,7 @@ fn ArtistDetail(artist: String) -> Element {
 								let position = group.offset + index;
 								move |_| ctx.play_list(&ids, position)
 							},
-							track: track.clone(),
+							track: Rc::clone(track),
 						}
 					}
 				}
@@ -498,11 +512,11 @@ fn PlaylistDetail(id: PlaylistId) -> Element {
 	let found = {
 		let state = ctx.state.read();
 		state.playlists.get(id).map(|playlist| {
-			let tracks: Vec<Track> = playlist
+			let tracks: Vec<Rc<Track>> = playlist
 				.track_ids
 				.iter()
 				.filter_map(|track_id| state.tracks.get(track_id))
-				.cloned()
+				.map(|t| Rc::new(t.clone()))
 				.collect();
 			(
 				playlist.name.clone(),
@@ -635,27 +649,54 @@ fn PlaylistDetail(id: PlaylistId) -> Element {
 }
 
 /// Search results across title, artist, and album.
+///
+/// The results follow the search field after a short pause in typing ([`SEARCH_DEBOUNCE`]), so
+/// fast typing does not filter the whole library on every keystroke.
 #[component]
-fn SearchResults(query: String) -> Element {
+fn SearchResults() -> Element {
 	let ctx = use_ctx();
-	let (tracks, albums) = {
-		let state = ctx.state.read();
+	let mut applied = use_signal(|| ctx.search.peek().trim().to_owned());
+	let mut generation = use_hook(|| CopyValue::new(0_u64));
+	use_effect(move || {
+		let query = ctx.search.read().trim().to_owned();
+		let token = {
+			let mut value = generation.write();
+			*value = value.wrapping_add(1);
+			*value
+		};
+		if *applied.peek() == query {
+			return;
+		}
+		spawn(async move {
+			tokio::time::sleep(SEARCH_DEBOUNCE).await;
+			// A later keystroke superseded this one.
+			if *generation.peek() == token {
+				applied.set(query);
+			}
+		});
+	});
+	let results = use_memo(move || {
 		// Lowercased once for the whole library instead of once per track.
-		let needle = normalize_query(&query);
-		let tracks: Vec<Track> = state
-			.sorted_library()
-			.into_iter()
+		let needle = normalize_query(&applied.read());
+		let tracks: Vec<Rc<Track>> = ctx
+			.library
+			.read()
+			.iter()
 			.filter(|t| t.matches_query_lower(&needle))
 			.cloned()
 			.collect();
-		let albums: Vec<AlbumSummary> = state
-			.albums()
-			.into_iter()
+		let albums: Vec<AlbumSummary> = ctx
+			.albums
+			.read()
+			.iter()
 			.filter(|a| contains_ignore_case(&a.title, &needle) || contains_ignore_case(&a.artist, &needle))
 			.take(SEARCH_ALBUM_LIMIT)
+			.cloned()
 			.collect();
-		(tracks, albums)
-	};
+		(TrackRows::new(tracks), albums)
+	});
+	let (tracks, albums) = results();
+	let query = applied();
 	let song_count = tracks.len();
 
 	rsx! {

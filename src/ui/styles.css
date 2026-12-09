@@ -20,6 +20,10 @@
 	--accent: var(--accent-text);
 	--accent-soft: rgba(214, 0, 23, 0.1);
 	--on-accent: #ffffff;
+	/* `--danger-fill` carries white text (>= 4.5:1); `--danger-text` is for text on neutral surfaces. */
+	--danger-fill: #d7231a;
+	--danger-fill-hover: #bf1d15;
+	--danger-text: #c81e15;
 
 	--bg: #ffffff;
 	--bg-elevated: #ffffff;
@@ -30,7 +34,7 @@
 
 	--text: #1d1d1f;
 	--text-secondary: rgba(60, 60, 67, 0.74);
-	--text-tertiary: rgba(60, 60, 67, 0.6);
+	--text-tertiary: rgba(60, 60, 67, 0.68);
 	--separator: rgba(60, 60, 67, 0.12);
 	--fill: rgba(120, 120, 128, 0.12);
 	--fill-strong: rgba(120, 120, 128, 0.2);
@@ -70,9 +74,10 @@
 
 .app[data-theme="dark"] {
 	--accent-fill: #dc1b38;
-	--accent-fill-hover: #e8304b;
-	--accent-text: #ff6476;
+	--accent-fill-hover: #c91632;
+	--accent-text: #ff7383;
 	--accent-soft: rgba(255, 100, 118, 0.16);
+	--danger-text: #ff6961;
 
 	--bg: #1c1c1e;
 	--bg-elevated: #2c2c2e;
@@ -338,12 +343,12 @@ p {
 }
 
 .button.destructive {
-	background: #ff3b30;
+	background: var(--danger-fill);
 	color: #ffffff;
 }
 
 .button.destructive:hover:not(:disabled) {
-	background: #e5352b;
+	background: var(--danger-fill-hover);
 }
 
 .button.icon-only {
@@ -736,6 +741,22 @@ p {
 	transform: translateX(4px);
 	pointer-events: none;
 	transition: opacity 160ms var(--ease), transform 220ms var(--spring);
+}
+
+/* The clickable part of a playlist entry fills the row; the action buttons sit next to it. */
+.playlist-item {
+	padding: 0;
+}
+
+.playlist-link {
+	display: flex;
+	flex: 1;
+	align-items: center;
+	gap: 10px;
+	min-width: 0;
+	height: 100%;
+	padding: 0 10px;
+	border-radius: inherit;
 }
 
 .playlist-item:hover .nav-item-actions,
@@ -1357,6 +1378,31 @@ p {
 	border-radius: var(--radius-md);
 }
 
+.album-card {
+	position: relative;
+}
+
+/* The clickable part of an album card; the play button sits next to it, not inside it. */
+.album-link {
+	display: block;
+	border-radius: var(--radius-md);
+}
+
+/* Covers exactly the artwork (cards are as wide as their square cover) and follows its motion. */
+.album-cover-actions {
+	position: absolute;
+	top: 0;
+	left: 0;
+	right: 0;
+	aspect-ratio: 1;
+	pointer-events: none;
+	transition: transform 360ms var(--spring);
+}
+
+.album-cover-actions .cover-play {
+	pointer-events: auto;
+}
+
 .album-cover {
 	position: relative;
 	aspect-ratio: 1;
@@ -1377,7 +1423,12 @@ p {
 	box-shadow: var(--shadow-lg);
 }
 
-.album-card:active .album-cover {
+.album-card:hover .album-cover-actions {
+	transform: translateY(-4px);
+}
+
+.album-card:active .album-cover,
+.album-card:active .album-cover-actions {
 	transform: translateY(-1px) scale(0.98);
 }
 
@@ -1805,7 +1856,7 @@ button.hero-description {
 	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
 }
 
-.range:hover::-webkit-slider-thumb,
+.range:hover:not(:disabled)::-webkit-slider-thumb,
 .range:focus-visible::-webkit-slider-thumb,
 .range:active::-webkit-slider-thumb {
 	transform: scale(1);
@@ -2628,7 +2679,7 @@ button.hero-description {
 }
 
 .field-error {
-	color: #ff3b30;
+	color: var(--danger-text);
 	font-size: 12px;
 	animation: fade-in 200ms var(--ease);
 }
@@ -2818,15 +2869,15 @@ button.hero-description {
 }
 
 .menu-item.danger {
-	color: #ff3b30;
+	color: var(--danger-text);
 }
 
 .menu-item.danger .icon {
-	color: #ff3b30;
+	color: var(--danger-text);
 }
 
 .menu-item.danger:hover {
-	background: #ff3b30;
+	background: var(--danger-fill);
 	color: #ffffff;
 }
 
@@ -2894,7 +2945,7 @@ button.hero-description {
 }
 
 .toast.success .toast-icon {
-	background: #34c759;
+	background: #248a3d;
 }
 
 .toast.info .toast-icon {
@@ -3158,13 +3209,19 @@ button.hero-description {
 
 	/* A compact volume slider stays usable down to the 920px minimum window width. */
 	.player-bar {
-		grid-template-columns: minmax(130px, 1fr) minmax(240px, 1.5fr) minmax(160px, 0.85fr);
+		grid-template-columns: minmax(128px, 1fr) minmax(230px, 1.45fr) minmax(172px, 0.85fr);
 		gap: 10px;
 		padding: 0 14px 0 12px;
 	}
 
 	.player-bar .volume .range {
 		width: 68px;
+	}
+
+	/* The buttons keep their size; only the slider gives way when space runs out. */
+	.pb-right > .icon-button,
+	.volume > .icon-button {
+		flex-shrink: 0;
 	}
 }
 

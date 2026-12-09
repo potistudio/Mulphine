@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 
 use super::app::{Route, use_ctx};
 use super::icons;
-use super::player_bar::{TransportControls, use_now_playing};
+use super::player_bar::{TransportControls, badge_text, queue_button_label, use_now_playing, use_queue_count};
 use super::widgets::{Artwork, Scrubber, VolumeControl};
 
 /// The overlay stays mounted so that both opening and closing are animated by CSS.
@@ -15,6 +15,8 @@ pub fn NowPlaying() -> Element {
 	let playing = use_memo(move || ctx.state.read().is_playing);
 	let open = (ctx.now_playing_open)();
 	let queue_open = (ctx.queue_open)();
+	let queued = use_queue_count();
+	let queue_label = queue_button_label(queued());
 	let info = info();
 	// Leaves the full-screen view and shows a library page.
 	let go = move |route: Route| {
@@ -50,12 +52,15 @@ pub fn NowPlaying() -> Element {
 				{icons::chevron_down()}
 			}
 			button {
-				class: if queue_open { "icon-button np-queue active" } else { "icon-button np-queue" },
+				class: if queue_open { "icon-button np-queue with-badge active" } else { "icon-button np-queue with-badge" },
 				title: "再生キュー",
-				"aria-label": "再生キューを表示",
+				"aria-label": queue_label,
 				"aria-pressed": queue_open,
 				onclick: move |_| ctx.toggle_queue(),
 				{icons::queue()}
+				if queued() > 0 {
+					span { class: "badge", "aria-hidden": "true", {badge_text(queued())} }
+				}
 			}
 			div { class: "np-body",
 				div { class: "np-artwork",

@@ -90,6 +90,8 @@ pub struct AppState {
 	load_failures: usize,
 	/// Set when `artworks` changed since the last [`Self::take_artworks_dirty`].
 	artworks_dirty: bool,
+	/// Revision of the track library, increased whenever tracks are added or removed.
+	library_rev: u64,
 }
 
 impl std::fmt::Debug for AppState {
@@ -156,6 +158,7 @@ impl AppState {
 			last_finished_playback_id: 0,
 			load_failures: 0,
 			artworks_dirty,
+			library_rev: 1,
 		}
 	}
 
@@ -177,6 +180,14 @@ impl AppState {
 			sort_order: self.sort_order,
 			..PersistedState::default()
 		}
+	}
+
+	/// Revision of the track library: increases every time tracks are added or removed.
+	///
+	/// Views derived from the whole library (sorted lists, albums, artists) only need to be rebuilt
+	/// when this value changes, not on every playback or queue change.
+	pub fn library_rev(&self) -> u64 {
+		self.library_rev
 	}
 
 	/// Returns `true` when `artworks` changed and has not been saved yet (see [`Self::take_artworks_dirty`]).
@@ -218,6 +229,9 @@ impl AppState {
 			self.track_order.push(track.id);
 			self.tracks.insert(track.id, track);
 		}
+		if !report.added.is_empty() {
+			self.library_rev = self.library_rev.wrapping_add(1);
+		}
 		report
 	}
 
@@ -228,6 +242,7 @@ impl AppState {
 		let Some(track) = self.tracks.remove(&track_id) else {
 			return false;
 		};
+		self.library_rev = self.library_rev.wrapping_add(1);
 		self.track_order.retain(|&id| id != track_id);
 		self.playlists.remove_track_everywhere(track_id);
 		if let Some(artwork_id) = track.artwork_id {
@@ -527,12 +542,6 @@ impl AppState {
 		self.theme
 	}
 
-	/// Polls the backend and applies [`Self::handle_audio_tick`].
-	pub fn poll_audio(&mut self) -> bool {
-		let snapshot = self.audio.snapshot();
-		self.handle_audio_tick(&snapshot)
-	}
-
 	/// Returns `true` when [`Self::handle_audio_tick`] would change something for `snapshot`.
 	///
 	/// Cheap enough to call on every poll, so callers can avoid taking a write lock otherwise.
@@ -554,8 +563,11 @@ impl AppState {
 	/// - An end-of-track event that arrives while paused is left pending instead of being
 	///   dropped, so it is not lost to a race with the user's pause.
 	/// - When the loaded track fails to load, playback skips ahead. After as many failures in a
-	///   row as there are tracks in the library (or at the end of the queue), playback stops
-	///   cleanly instead of claiming to play.
+	///   row as there are tracks the queue can still reach (capped by the library size), or at the
+	///   end of the queue, playback stops cleanly instead of claiming to play.
+	///
+	/// Callers poll [`AudioBackend::snapshot`] and check [`Self::wants_audio_tick`] first, so that
+	/// the state is only written when something changed.
 	pub fn handle_audio_tick(&mut self, snapshot: &AudioSnapshot) -> bool {
 		self.last_error.clone_from(&snapshot.last_error);
 		if self.loaded_track.is_some() && snapshot.current_track_id == self.loaded_track {
@@ -582,7 +594,12 @@ impl AppState {
 				return false;
 			}
 			self.load_failures += 1;
-			if self.load_failures >= self.tracks.len().max(1) {
+			// Every track the queue can still reach may be tried once; a failure streak longer than
+			// that means the queue would only cycle through broken files.
+			let reachable = (self.queue.context.len() + self.queue.up_next.len() + 1)
+				.min(self.tracks.len())
+				.max(1);
+			if self.load_failures >= reachable {
 				self.stop_playback();
 			} else {
 				// Repeat one would reload the same unreadable file, so a failure always moves on.
@@ -681,7 +698,7 @@ mod tests {
 		let file = dir.path().join("song.wav");
 		std::fs::write(&file, b"x").unwrap();
 		let asset = ArtworkAsset {
-			data_uri: "data:".to_owned(),
+			data_uri: "data:".into(),
 			accent_rgb: [1, 2, 3],
 		};
 
@@ -715,7 +732,7 @@ mod tests {
 		state.artworks.insert(
 			artwork_id.clone(),
 			ArtworkAsset {
-				data_uri: String::new(),
+				data_uri: "".into(),
 				accent_rgb: [0; 3],
 			},
 		);
@@ -1077,7 +1094,7 @@ mod tests {
 		let mut persisted = state.to_persisted();
 		persisted.tracks[0].artwork_id = Some(ArtworkId("used".to_owned()));
 		let asset = ArtworkAsset {
-			data_uri: String::new(),
+			data_uri: "".into(),
 			accent_rgb: [0; 3],
 		};
 		let artworks = HashMap::from([

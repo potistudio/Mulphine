@@ -47,6 +47,23 @@ pub fn badge_text(count: usize) -> String {
 	}
 }
 
+/// Number of queued tracks after the current one, re-rendering only when it changes.
+pub fn use_queue_count() -> Memo<usize> {
+	let ctx = use_ctx();
+	use_memo(move || {
+		let state = ctx.state.read();
+		state.queue.up_next.len() + state.queue.upcoming.len()
+	})
+}
+
+/// Accessible name of a queue button, including the number of queued tracks.
+pub fn queue_button_label(count: usize) -> String {
+	match count {
+		0 => "再生キューを表示".to_owned(),
+		count => format!("再生キューを表示（{count}曲）"),
+	}
+}
+
 /// Shuffle, previous, play/pause, next, and repeat buttons.
 #[component]
 pub fn TransportControls(#[props(default)] large: bool) -> Element {
@@ -131,15 +148,9 @@ pub fn TransportControls(#[props(default)] large: bool) -> Element {
 pub fn PlayerBar() -> Element {
 	let ctx = use_ctx();
 	let info = use_now_playing();
-	let queued = use_memo(move || {
-		let state = ctx.state.read();
-		state.queue.up_next.len() + state.queue.upcoming.len()
-	});
+	let queued = use_queue_count();
 	let queue_open = (ctx.queue_open)();
-	let queue_label = match queued() {
-		0 => "再生キューを表示".to_owned(),
-		count => format!("再生キューを表示（{count}曲）"),
-	};
+	let queue_label = queue_button_label(queued());
 	let info = info();
 	let duration = info.as_ref().map_or(0.0, |i| i.duration_secs);
 	let artwork_id = info.as_ref().and_then(|i| i.artwork_id.clone());

@@ -1,6 +1,7 @@
 //! Dialogs, the track context menu, and toast notifications.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use dioxus::prelude::*;
 
@@ -33,12 +34,14 @@ pub fn ModalHost() -> Element {
 				"aria-labelledby": MODAL_TITLE_ID,
 				onclick: move |event| event.stop_propagation(),
 				{
+					// Every dialog is keyed by its target, so reopening it for another target while the
+					// previous one fades out starts from a fresh form instead of keeping stale input.
 					match modal {
 						Modal::CreatePlaylist { with_track } => rsx! {
-							PlaylistForm { editing: None, with_track }
+							PlaylistForm { key: "create-{with_track:?}", editing: None, with_track }
 						},
 						Modal::EditPlaylist(id) => rsx! {
-							PlaylistForm { editing: Some(id), with_track: None }
+							PlaylistForm { key: "edit-{id.0}", editing: Some(id), with_track: None }
 						},
 						Modal::DeletePlaylist(id) => rsx! {
 							// The key remounts the dialog when the target changes, so the cached name always
@@ -46,10 +49,10 @@ pub fn ModalHost() -> Element {
 							DeletePlaylist { key: "{id.0}", id }
 						},
 						Modal::AddToPlaylist(track_id) => rsx! {
-							AddToPlaylist { track_id }
+							AddToPlaylist { key: "{track_id.0}", track_id }
 						},
 						Modal::AddSongs(id) => rsx! {
-							AddSongs { id }
+							AddSongs { key: "{id.0}", id }
 						},
 						Modal::RemoveTrack(track_id) => rsx! {
 							// See `DeletePlaylist`: the key keeps the cached title in step with the target.
@@ -148,7 +151,8 @@ fn PlaylistForm(editing: Option<PlaylistId>, with_track: Option<TrackId>) -> Ele
 						show_error.set(false);
 					},
 					onkeydown: move |event| {
-						if event.key() == Key::Enter {
+						// Enter that confirms an IME conversion must not submit the form.
+						if event.key() == Key::Enter && !event.data().is_composing() {
 							submit();
 						}
 					},
@@ -339,9 +343,11 @@ fn AddToPlaylist(track_id: TrackId) -> Element {
 					placeholder: "新規プレイリスト名",
 					maxlength: "120",
 					value: "{new_name}",
+					onmounted: focus,
 					oninput: move |event| new_name.set(event.value()),
 					onkeydown: move |event| {
-						if event.key() == Key::Enter {
+						// Enter that confirms an IME conversion must not create a playlist.
+						if event.key() == Key::Enter && !event.data().is_composing() {
 							create();
 						}
 					},
@@ -400,42 +406,51 @@ fn AddSongs(id: PlaylistId) -> Element {
 	let ctx = use_ctx();
 	let mut query = use_signal(String::new);
 	let selected = use_signal(HashSet::<TrackId>::new);
-	// Recomputed only when the library or the query changes, not on every selection change.
-	let listing = use_memo(move || {
+	// Name and members of the playlist; changes only when the playlist itself changes.
+	let playlist = use_memo(move || {
 		let state = ctx.state.read();
-		let playlist = state.playlists.get(id)?;
+		state.playlists.get(id).map(|p| {
+			let members: HashSet<TrackId> = p.track_ids.iter().copied().collect();
+			(p.name.clone(), members)
+		})
+	});
+	// Recomputed only when the library, the playlist, or the query changes, not on every selection
+	// change. The rows are shared, so a selection change does not copy them.
+	let listing = use_memo(move || {
+		let playlist = playlist.read();
+		let (name, members) = playlist.as_ref()?;
 		let needle = normalize_query(&query.read());
-		let rows: Vec<SongChoice> = state
-			.sorted_library()
-			.into_iter()
+		let library = ctx.library.read();
+		let rows: Vec<Rc<SongChoice>> = library
+			.iter()
 			.filter(|t| t.matches_query_lower(&needle))
-			.map(|t| SongChoice {
-				id: t.id,
-				title: t.title.clone(),
-				artist: t.artist.clone(),
-				artwork_id: t.artwork_id.clone(),
-				duration: format_duration(t.duration_secs),
-				member: playlist.track_ids.contains(&t.id),
+			.map(|t| {
+				Rc::new(SongChoice {
+					id: t.id,
+					title: t.title.clone(),
+					artist: t.artist.clone(),
+					artwork_id: t.artwork_id.clone(),
+					duration: format_duration(t.duration_secs),
+					member: members.contains(&t.id),
+				})
 			})
 			.collect();
-		Some((playlist.name.clone(), rows, state.tracks.is_empty()))
+		Some((name.clone(), Rc::new(rows), library.is_empty()))
 	});
-	let listing = listing.read();
-	let Some((name, rows, library_empty)) = listing.as_ref() else {
+	let Some((name, rows, library_empty)) = listing() else {
 		return rsx! {
 			div { class: "modal-body",
 				p { class: "modal-text", "このプレイリストは見つかりません" }
 			}
 		};
 	};
-	let library_empty = *library_empty;
 	let search_empty = normalize_query(&query.read()).is_empty();
 
 	let chosen = selected.read();
 	let count = chosen.len();
 	let selectable: Vec<TrackId> = rows.iter().filter(|r| !r.member).map(|r| r.id).collect();
 	let all_selected = !selectable.is_empty() && selectable.iter().all(|t| chosen.contains(t));
-	let row_states: Vec<(SongChoice, bool)> = rows.iter().map(|r| (r.clone(), chosen.contains(&r.id))).collect();
+	let row_states: Vec<(Rc<SongChoice>, bool)> = rows.iter().map(|r| (Rc::clone(r), chosen.contains(&r.id))).collect();
 	drop(chosen);
 
 	rsx! {
@@ -510,9 +525,8 @@ fn AddSongs(id: PlaylistId) -> Element {
 				disabled: count == 0,
 				onclick: move |_| {
 					let ids: Vec<TrackId> = {
-						let order = ctx.state.peek();
 						let chosen = selected.peek();
-						order.sorted_library().into_iter().map(|t| t.id).filter(|t| chosen.contains(t)).collect()
+						ctx.library.peek().iter().map(|t| t.id).filter(|t| chosen.contains(t)).collect()
 					};
 					let added = ctx.update(|s| s.playlists.add_tracks(id, &ids)).unwrap_or(0);
 					ctx.close_modal();
@@ -532,7 +546,7 @@ fn AddSongs(id: PlaylistId) -> Element {
 
 /// One selectable row of [`AddSongs`]. Re-renders only when its own selection changes.
 #[component]
-fn SongChoiceRow(song: SongChoice, is_selected: bool, selected: Signal<HashSet<TrackId>>) -> Element {
+fn SongChoiceRow(song: Rc<SongChoice>, is_selected: bool, selected: Signal<HashSet<TrackId>>) -> Element {
 	let track_id = song.id;
 	let member = song.member;
 	let class = if member {
@@ -554,7 +568,7 @@ fn SongChoiceRow(song: SongChoice, is_selected: bool, selected: Signal<HashSet<T
 					set.insert(track_id);
 				}
 			},
-			Artwork { artwork_id: song.artwork_id, class: "tiny" }
+			Artwork { artwork_id: song.artwork_id.clone(), class: "tiny" }
 			span { class: "pick-text",
 				span { class: "pick-label ellipsis", "{song.title}" }
 				span { class: "pick-sub ellipsis", "{song.artist}" }
@@ -598,6 +612,8 @@ pub fn TrackMenuHost() -> Element {
 				button {
 					class: "menu-item",
 					role: "menuitem",
+					// Keyboard users land in the menu; Tab stays inside it until it closes.
+					onmounted: focus,
 					onclick: move |_| {
 						ctx.close_menu();
 						ctx.play_next(track_id);

@@ -6,7 +6,49 @@ use dioxus::prelude::*;
 
 use super::app::{Route, TrackMenu, use_ctx};
 use super::icons;
-use crate::domain::{ArtworkId, PlaylistId, Track, format_duration};
+use crate::domain::{ArtworkId, PlaylistId, Track, TrackId, format_duration};
+
+/// An immutable list of tracks shared between renders without copying the tracks.
+///
+/// Two lists are equal only when they are the same allocation, so comparing props is O(1). A new
+/// list is built whenever its content may have changed.
+#[derive(Clone, Debug, Default)]
+pub struct TrackRows(Rc<[Rc<Track>]>);
+
+impl TrackRows {
+	/// Wraps `tracks`.
+	pub fn new(tracks: Vec<Rc<Track>>) -> Self {
+		Self(tracks.into())
+	}
+
+	/// Ids of the tracks, in order.
+	pub fn ids(&self) -> Vec<TrackId> {
+		self.0.iter().map(|t| t.id).collect()
+	}
+}
+
+impl std::ops::Deref for TrackRows {
+	type Target = [Rc<Track>];
+
+	fn deref(&self) -> &Self::Target {
+		&self.0
+	}
+}
+
+impl PartialEq for TrackRows {
+	fn eq(&self, other: &Self) -> bool {
+		Rc::ptr_eq(&self.0, &other.0)
+	}
+}
+
+/// The current track and whether it plays, re-rendering the caller only when one of them changes.
+pub fn use_playback_marker() -> Memo<(Option<TrackId>, bool)> {
+	let ctx = use_ctx();
+	use_memo(move || {
+		let state = ctx.state.read();
+		(state.queue.current, state.is_playing)
+	})
+}
 
 /// Identifies an album in [`Route::AlbumDetail`], matching how albums are grouped.
 pub fn album_key(title: &str, album_artist: &str) -> String {
@@ -130,7 +172,9 @@ pub fn VolumeControl(#[props(default, into)] class: String) -> Element {
 		(state.volume, state.muted)
 	});
 	let (volume, muted) = levels();
-	let shown = preview().unwrap_or(if muted { 0.0 } else { volume });
+	// A keyboard volume step is heard at once but saved a moment later; show it meanwhile.
+	let pending = (ctx.pending_volume)();
+	let shown = preview().or(pending).unwrap_or(if muted { 0.0 } else { volume });
 	let percent = shown * 100.0;
 	let label = if muted { "ミュートを解除" } else { "ミュート" };
 
@@ -235,10 +279,20 @@ impl DragState {
 	/// Starts dragging the row at `index`.
 	pub fn start(mut self, index: usize) {
 		self.from.set(Some(index));
+		// A drop target left over from an earlier drag must not show an indicator.
+		if self.over.peek().is_some() {
+			self.over.set(None);
+		}
 	}
 
 	/// Marks the row at `index` as the one under the pointer.
+	///
+	/// Ignored unless a row of this list is being dragged, so a drag from another list never
+	/// leaves a stale target behind.
 	pub fn enter(mut self, index: usize) {
+		if self.from.peek().is_none() {
+			return;
+		}
 		if *self.over.peek() != Some(index) {
 			self.over.set(Some(index));
 		}
@@ -322,7 +376,7 @@ pub fn open_menu_at(mut signal: Signal<Option<TrackMenu>>, menu: TrackMenu, anch
 /// the affected rows re-render while dragging.
 #[component]
 pub fn TrackRow(
-	track: Track,
+	track: Rc<Track>,
 	lead: RowLead,
 	#[props(default = true)] show_album: bool,
 	is_current: bool,
@@ -408,12 +462,12 @@ pub fn TrackRow(
 			if slot.is_some() {
 				div {
 					class: "cell grip",
+					role: "cell",
 					title: "ドラッグして並べ替え",
-					"aria-hidden": "true",
 					{icons::grip()}
 				}
 			}
-			div { class: "cell lead",
+			div { class: "cell lead", role: "cell",
 				{
 					match lead {
 						RowLead::Artwork => rsx! {
@@ -448,10 +502,10 @@ pub fn TrackRow(
 					}
 				}
 			}
-			div { class: "cell title",
+			div { class: "cell title", role: "cell",
 				span { class: "ellipsis", title: "{track.title}", "{track.title}" }
 			}
-			div { class: "cell artist",
+			div { class: "cell artist", role: "cell",
 				button {
 					class: "link ellipsis",
 					title: "{track.artist}",
@@ -461,7 +515,7 @@ pub fn TrackRow(
 				}
 			}
 			if show_album {
-				div { class: "cell album",
+				div { class: "cell album", role: "cell",
 					button {
 						class: "link ellipsis",
 						title: "{track.album}",
@@ -473,6 +527,7 @@ pub fn TrackRow(
 			}
 			div {
 				class: "cell actions",
+				role: "cell",
 				ondoubleclick: move |event| event.stop_propagation(),
 				if let Some(slot) = slot {
 					button {
@@ -510,7 +565,7 @@ pub fn TrackRow(
 					{icons::more_horiz()}
 				}
 			}
-			div { class: "cell duration", "{duration}" }
+			div { class: "cell duration", role: "cell", "{duration}" }
 		}
 	}
 }
@@ -526,16 +581,22 @@ pub fn TrackListHeader(#[props(default = true)] show_album: bool, #[props(defaul
 	rsx! {
 		div { class, role: "row",
 			if reorderable {
-				div { class: "cell grip" }
+				div { class: "cell grip", role: "columnheader", "aria-label": "並べ替え" }
 			}
-			div { class: "cell lead" }
-			div { class: "cell title", "曲名" }
-			div { class: "cell artist", "アーティスト" }
+			div { class: "cell lead", role: "columnheader", "aria-label": "再生" }
+			div { class: "cell title", role: "columnheader", "曲名" }
+			div { class: "cell artist", role: "columnheader", "アーティスト" }
 			if show_album {
-				div { class: "cell album", "アルバム" }
+				div { class: "cell album", role: "columnheader", "アルバム" }
 			}
-			div { class: "cell actions" }
-			div { class: "cell duration", title: "再生時間", "aria-label": "再生時間", {icons::clock()} }
+			div { class: "cell actions", role: "columnheader", "aria-label": "操作" }
+			div {
+				class: "cell duration",
+				role: "columnheader",
+				title: "再生時間",
+				"aria-label": "再生時間",
+				{icons::clock()}
+			}
 		}
 	}
 }

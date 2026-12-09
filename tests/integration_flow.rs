@@ -156,7 +156,7 @@ fn read_all(scanned: &[PathBuf]) -> (Vec<ImportEntry>, usize) {
 /// An artwork asset whose payload does not need to be a decodable image.
 fn artwork_asset(tag: &str) -> ArtworkAsset {
 	ArtworkAsset {
-		data_uri: format!("data:image/png;base64,{tag}"),
+		data_uri: format!("data:image/png;base64,{tag}").into(),
 		accent_rgb: [12, 34, 56],
 	}
 }

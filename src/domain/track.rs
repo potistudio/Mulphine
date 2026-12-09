@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -28,7 +29,9 @@ pub struct ArtworkId(pub String);
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ArtworkAsset {
 	/// `data:` URI (base64-encoded JPEG or PNG).
-	pub data_uri: String,
+	///
+	/// Shared so that the UI clones it in O(1); it is still saved as a plain JSON string.
+	pub data_uri: Arc<str>,
 	/// Representative accent color extracted from the image.
 	pub accent_rgb: [u8; 3],
 }
@@ -83,8 +86,12 @@ pub fn normalize_query(query: &str) -> String {
 
 /// Returns `true` when `needle_lower` (already lowercase) appears in `haystack`, ignoring case.
 ///
-/// ASCII text is compared without allocating; other text is lowercased first.
+/// An empty needle matches every haystack. ASCII text is compared without allocating; other text
+/// is lowercased first.
 pub fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+	if needle_lower.is_empty() {
+		return true;
+	}
 	if haystack.is_ascii() && needle_lower.is_ascii() {
 		let (haystack, needle) = (haystack.as_bytes(), needle_lower.as_bytes());
 		needle.len() <= haystack.len()
@@ -198,20 +205,31 @@ fn cmp_stable_identity(a: &Track, b: &Track) -> Ordering {
 }
 
 /// Lowercased text of a track, computed once per sort instead of once per comparison.
+///
+/// Only the keys used by the sort field are built: `primary` and `secondary` stay empty (and do not
+/// allocate) for [`SortField::AddedAt`], [`SortField::Title`], and [`SortField::Duration`].
 struct SortKey<'a> {
 	track: &'a Track,
+	/// Lowercased title, used by [`SortField::Title`] and by the album position tie-breaker.
 	title: String,
-	artist: String,
-	album: String,
+	/// Lowercased artist ([`SortField::Artist`]) or album title ([`SortField::Album`]).
+	primary: String,
+	/// Lowercased album title ([`SortField::Artist`]) or album artist ([`SortField::Album`]).
+	secondary: String,
 }
 
 impl<'a> SortKey<'a> {
-	fn new(track: &'a Track) -> Self {
+	fn new(track: &'a Track, field: SortField) -> Self {
+		let (primary, secondary) = match field {
+			SortField::Artist => (track.artist.to_lowercase(), track.album.to_lowercase()),
+			SortField::Album => (track.album.to_lowercase(), track.display_album_artist().to_lowercase()),
+			SortField::AddedAt | SortField::Title | SortField::Duration => (String::new(), String::new()),
+		};
 		Self {
 			track,
 			title: track.title.to_lowercase(),
-			artist: track.artist.to_lowercase(),
-			album: track.album.to_lowercase(),
+			primary,
+			secondary,
 		}
 	}
 }
@@ -238,8 +256,10 @@ fn cmp_keyed_album_position(a: &SortKey<'_>, b: &SortKey<'_>) -> Ordering {
 /// Returns the tracks sorted by `field` in the given `order`.
 ///
 /// Ties are broken by album position and path so that the result is deterministic.
-/// [`SortField::Album`] only reverses the album order for [`SortOrder::Desc`]: tracks inside each
-/// album always keep their natural disc and track number order.
+/// [`SortField::Album`] orders albums by title, then album artist, so two albums with the same
+/// title by different artists never interleave. It only reverses the album order for
+/// [`SortOrder::Desc`]: tracks inside each album always keep their natural disc and track number
+/// order.
 pub fn sorted_tracks<'a, I>(tracks: I, field: SortField, order: SortOrder) -> Vec<&'a Track>
 where
 	I: IntoIterator<Item = &'a Track>,
@@ -248,17 +268,24 @@ where
 		SortOrder::Asc => ordering,
 		SortOrder::Desc => ordering.reverse(),
 	};
-	let mut keyed: Vec<SortKey<'a>> = tracks.into_iter().map(SortKey::new).collect();
+	let mut keyed: Vec<SortKey<'a>> = tracks.into_iter().map(|track| SortKey::new(track, field)).collect();
 	keyed.sort_by(|a, b| {
 		let (x, y) = (a.track, b.track);
 		let primary = match field {
 			SortField::AddedAt => apply_order(x.added_at.cmp(&y.added_at)),
 			SortField::Title => apply_order(cmp_keyed(&a.title, &x.title, &b.title, &y.title)),
 			SortField::Artist => apply_order(
-				cmp_keyed(&a.artist, &x.artist, &b.artist, &y.artist)
-					.then_with(|| cmp_keyed(&a.album, &x.album, &b.album, &y.album)),
+				cmp_keyed(&a.primary, &x.artist, &b.primary, &y.artist)
+					.then_with(|| cmp_keyed(&a.secondary, &x.album, &b.secondary, &y.album)),
 			),
-			SortField::Album => apply_order(cmp_keyed(&a.album, &x.album, &b.album, &y.album)),
+			SortField::Album => apply_order(cmp_keyed(&a.primary, &x.album, &b.primary, &y.album).then_with(|| {
+				cmp_keyed(
+					&a.secondary,
+					x.display_album_artist(),
+					&b.secondary,
+					y.display_album_artist(),
+				)
+			})),
 			SortField::Duration => apply_order(x.duration_secs.total_cmp(&y.duration_secs)),
 		};
 		primary
@@ -442,6 +469,35 @@ pub(crate) mod tests {
 			titles(&sorted_tracks(&all, SortField::Album, SortOrder::Desc)),
 			["Opener", "Closer", "First", "Second"]
 		);
+	}
+
+	#[test]
+	fn album_sort_keeps_same_titled_albums_by_different_artists_apart() {
+		let mut a1 = track("A one", "Alpha", "Greatest Hits");
+		a1.track_number = Some(1);
+		let mut a2 = track("A two", "Alpha", "Greatest Hits");
+		a2.track_number = Some(2);
+		let mut b1 = track("B one", "Beta", "Greatest Hits");
+		b1.track_number = Some(1);
+		let mut b2 = track("B two", "Beta", "Greatest Hits");
+		b2.track_number = Some(2);
+		let all = [b2, a1, b1, a2];
+
+		assert_eq!(
+			titles(&sorted_tracks(&all, SortField::Album, SortOrder::Asc)),
+			["A one", "A two", "B one", "B two"]
+		);
+		assert_eq!(
+			titles(&sorted_tracks(&all, SortField::Album, SortOrder::Desc)),
+			["B one", "B two", "A one", "A two"]
+		);
+	}
+
+	#[test]
+	fn contains_ignore_case_accepts_an_empty_needle() {
+		assert!(contains_ignore_case("", ""));
+		assert!(contains_ignore_case("abc", ""));
+		assert!(contains_ignore_case("夜に駆ける", ""));
 	}
 
 	#[test]

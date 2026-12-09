@@ -204,21 +204,26 @@ fn NavItem(label: String, active: bool, route: Route, icon: Element) -> Element 
 }
 
 /// One playlist entry with hover-revealed rename and delete buttons.
+///
+/// The link and the action buttons are siblings, so no button is nested inside another
+/// interactive element.
 #[component]
 fn PlaylistItem(id: PlaylistId, name: String, count: usize, active: bool) -> Element {
 	let ctx = use_ctx();
 	rsx! {
-		div {
-			class: if active { "nav-item playlist-item active" } else { "nav-item playlist-item" },
-			role: "button",
-			tabindex: "0",
-			title: "{name}",
-			"aria-label": "{name}（{count}曲）",
-			"aria-current": if active { "page" } else { "false" },
-			onclick: move |_| ctx.navigate(Route::PlaylistDetail(id)),
-			span { class: "nav-icon", {icons::playlist()} }
-			span { class: "nav-label ellipsis", "{name}" }
-			span { class: "nav-badge", "{count}" }
+		div { class: if active { "nav-item playlist-item active" } else { "nav-item playlist-item" },
+			div {
+				class: "playlist-link",
+				role: "button",
+				tabindex: "0",
+				title: "{name}",
+				"aria-label": "{name}（{count}曲）",
+				"aria-current": if active { "page" } else { "false" },
+				onclick: move |_| ctx.navigate(Route::PlaylistDetail(id)),
+				span { class: "nav-icon", {icons::playlist()} }
+				span { class: "nav-label ellipsis", "{name}" }
+				span { class: "nav-badge", "aria-hidden": "true", "{count}" }
+			}
 			span { class: "nav-item-actions",
 				button {
 					class: "icon-button tiny",

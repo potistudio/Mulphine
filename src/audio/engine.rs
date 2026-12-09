@@ -361,6 +361,11 @@ impl Worker {
 			}
 			let batch = coalesce_commands(batch);
 			let shutdown = batch.iter().any(|c| matches!(c, AudioCommand::Shutdown));
+			// Without a command and without audible playback nothing can change, so idle ticks skip
+			// rebuilding (and cloning the error of) the snapshot.
+			if batch.is_empty() && !disconnected && !self.is_advancing() {
+				continue;
+			}
 
 			let step = catch_unwind(AssertUnwindSafe(|| {
 				for command in batch {
@@ -393,6 +398,13 @@ impl Worker {
 		self.finished_event = None;
 		self.last_error = Some("音声エンジンで予期しないエラーが発生したため、再生を停止しました".to_owned());
 		self.publish();
+	}
+
+	/// `true` while a loaded track plays, so its position (or its end) changes without any command.
+	fn is_advancing(&self) -> bool {
+		self.loaded
+			.as_ref()
+			.is_some_and(|l| l.sink.is_some() && !l.paused && !l.finished)
 	}
 
 	fn effective_volume(&self) -> f32 {
@@ -429,6 +441,8 @@ impl Worker {
 				}
 			}
 			AudioCommand::Stop => {
+				// Nothing is loaded afterwards, so a pending end-of-track event no longer applies.
+				self.finished_event = None;
 				if let Some(sink) = self.loaded.take().and_then(|l| l.sink) {
 					sink.stop();
 				}

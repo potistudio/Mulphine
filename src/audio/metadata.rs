@@ -233,7 +233,13 @@ pub fn process_artwork(data: &[u8]) -> Result<(ArtworkId, ArtworkAsset), Metadat
 		"image/jpeg"
 	};
 	let data_uri = format!("data:{mime};base64,{}", BASE64.encode(encoded.into_inner()));
-	Ok((ArtworkId(fnv1a_hex(data)), ArtworkAsset { data_uri, accent_rgb }))
+	Ok((
+		ArtworkId(fnv1a_hex(data)),
+		ArtworkAsset {
+			data_uri: data_uri.into(),
+			accent_rgb,
+		},
+	))
 }
 
 /// Shrinks an image to fit within [`ARTWORK_MAX_EDGE`] on both sides. Smaller images are returned unchanged.

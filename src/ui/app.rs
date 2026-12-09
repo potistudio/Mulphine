@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -17,10 +18,13 @@ use super::now_playing::NowPlaying;
 use super::player_bar::PlayerBar;
 use super::queue_drawer::QueueDrawer;
 use super::sidebar::Sidebar;
+use super::widgets::TrackRows;
 use super::window_background;
 use crate::audio::metadata::{FALLBACK_ACCENT_RGB, SUPPORTED_EXTENSIONS};
 use crate::audio::{AudioBackend, AudioEngine, read_track_metadata, scan_paths};
-use crate::domain::{ArtworkAsset, ArtworkId, PlaylistId, ThemeMode, TrackId};
+use crate::domain::{
+	AlbumSummary, ArtistSummary, ArtworkAsset, ArtworkId, PlaylistId, ThemeMode, TrackId, sorted_tracks,
+};
 use crate::state::AppState;
 use crate::storage::{
 	PersistedState, StoragePaths, load_artworks_from, load_state_from, save_artworks_to, save_state_to,
@@ -40,6 +44,8 @@ const MAX_TOASTS: usize = 4;
 const SEEK_STEP_SECS: f64 = 5.0;
 /// Step of the Ctrl/Cmd + ↑/↓ volume shortcuts.
 const VOLUME_STEP: f32 = 0.05;
+/// Delay before a keyboard volume change is stored and saved, so a held shortcut saves once.
+const VOLUME_COMMIT_DELAY: Duration = Duration::from_millis(250);
 
 /// Length of the dialog exit animation (`modal-out` in the stylesheet).
 pub const MODAL_EXIT: Duration = Duration::from_millis(200);
@@ -208,6 +214,19 @@ pub struct Ctx {
 	pub toasts: Signal<Vec<Toast>>,
 	/// `true` while imported files are being scanned.
 	pub importing: Signal<bool>,
+	/// Mirror of [`AppState::library_rev`], set only when the revision changes.
+	pub library_rev: Signal<u64>,
+	/// Every library track in the current sort order. Rebuilt only when the library or the sort
+	/// settings change.
+	pub library: Memo<TrackRows>,
+	/// Albums of the library, rebuilt only when the library changes.
+	pub albums: Memo<Rc<Vec<AlbumSummary>>>,
+	/// Artists of the library, rebuilt only when the library changes.
+	pub artists: Memo<Rc<Vec<ArtistSummary>>>,
+	/// Volume applied by a keyboard shortcut but not stored in the state yet.
+	pub pending_volume: Signal<Option<f32>>,
+	/// Identifies the latest scheduled volume commit; older ones are skipped.
+	volume_seq: CopyValue<u64>,
 	/// `true` from opening a file dialog until its import finished.
 	import_busy: CopyValue<bool>,
 	saver: CopyValue<Option<SaveHandle>>,
@@ -274,9 +293,22 @@ impl Ctx {
 
 	/// Mutates the state without saving it (for transient changes such as play/pause).
 	pub fn mutate<R>(self, f: impl FnOnce(&mut AppState) -> R) -> R {
-		let mut state = self.state;
-		let mut guard = state.write();
-		f(&mut guard)
+		let result = {
+			let mut state = self.state;
+			let mut guard = state.write();
+			f(&mut guard)
+		};
+		self.sync_library_rev();
+		result
+	}
+
+	/// Publishes a new library revision, which rebuilds the views derived from the whole library.
+	fn sync_library_rev(self) {
+		let rev = self.state.peek().library_rev();
+		let mut signal = self.library_rev;
+		if *signal.peek() != rev {
+			signal.set(rev);
+		}
 	}
 
 	/// Mutates the state and schedules a save of the result.
@@ -294,6 +326,7 @@ impl Ctx {
 			};
 			(result, job)
 		};
+		self.sync_library_rev();
 		if let Some(saver) = self.saver.peek().as_ref() {
 			saver.queue.push(job);
 			// Fails only when the saver stopped; the close handler still flushes the queue.
@@ -358,6 +391,9 @@ impl Ctx {
 
 	/// Closes the top-most overlay, then clears an active search. Returns `false` when there was
 	/// nothing to close.
+	///
+	/// Overlays close in stacking order: dialog, context menu, queue drawer (drawn above the Now
+	/// Playing view), then Now Playing.
 	pub fn escape(self) -> bool {
 		let (mut menu, mut modal, mut now_playing, mut queue, mut search) = (
 			self.menu,
@@ -366,14 +402,14 @@ impl Ctx {
 			self.queue_open,
 			self.search,
 		);
-		if menu.peek().is_some() {
-			menu.set(None);
-		} else if modal.peek().is_some() {
+		if modal.peek().is_some() {
 			modal.set(None);
-		} else if *now_playing.peek() {
-			now_playing.set(false);
+		} else if menu.peek().is_some() {
+			menu.set(None);
 		} else if *queue.peek() {
 			queue.set(false);
+		} else if *now_playing.peek() {
+			now_playing.set(false);
 		} else if !search.peek().is_empty() {
 			search.set(String::new());
 		} else {
@@ -551,11 +587,32 @@ impl Ctx {
 		self.update(|s| s.set_volume(volume));
 	}
 
-	/// Raises or lowers the volume by `delta` and saves it.
+	/// Raises or lowers the volume by `delta`.
+	///
+	/// The new volume is heard (and shown) at once, but stored and saved only after
+	/// [`VOLUME_COMMIT_DELAY`] without another step, so holding the shortcut saves once.
 	pub fn step_volume(self, delta: f32) {
-		self.update(|s| {
-			let volume = s.volume + delta;
-			s.set_volume(volume);
+		let mut pending = self.pending_volume;
+		let base = (*pending.peek()).unwrap_or_else(|| self.state.peek().volume);
+		let volume = (base + delta).clamp(0.0, 1.0);
+		if !volume.is_finite() {
+			return;
+		}
+		self.preview_volume(volume);
+		pending.set(Some(volume));
+		let mut seq = self.volume_seq;
+		let token = {
+			let mut value = seq.write();
+			*value = value.wrapping_add(1);
+			*value
+		};
+		dioxus::core::spawn_forever(async move {
+			tokio::time::sleep(VOLUME_COMMIT_DELAY).await;
+			// A later step rescheduled the commit.
+			if *seq.peek() == token {
+				self.commit_volume(volume);
+				pending.set(None);
+			}
 		});
 	}
 
@@ -682,9 +739,11 @@ impl Ctx {
 ///
 /// - Keyboard shortcuts are captured on `window` so they work regardless of focus. Typing in text
 ///   fields is never intercepted, except for Escape, which closes overlays. Playback shortcuts are
-///   suppressed while a dialog is open, and Space with a modifier (e.g. the Ctrl+Space IME toggle)
-///   is left alone.
-/// - Tab is trapped inside an open dialog (and inside the expanded Now Playing view).
+///   suppressed while a dialog or the context menu is open, and Space with a modifier (e.g. the
+///   Ctrl+Space IME toggle) is left alone.
+/// - Ctrl/Cmd+F never opens the webview's find bar. It focuses the search field of an open dialog
+///   if it has one, does nothing over the Now Playing view, and focuses the sidebar search otherwise.
+/// - Tab is trapped inside an open dialog, the context menu, or the expanded Now Playing view.
 /// - Enter and Space activate focused `role="button"` / `role="option"` elements.
 /// - `dragover` must be cancelled synchronously for an element to accept a drop, so rows marked
 ///   with `data-dnd="true"` are handled here, but only for drags from the same `data-dnd-group`.
@@ -719,9 +778,12 @@ window.mulphineRestoreScroll = (view) => {
 const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), '
 	+ 'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 const dialogOpen = () => document.querySelector(".modal-backdrop:not(.closing)") !== null;
+const menuOpen = () => document.querySelector(".menu-layer:not(.closing)") !== null;
 const trapRoots = () => {
 	const dialog = document.querySelector('.modal-backdrop:not(.closing) [aria-modal="true"]');
 	if (dialog) return [dialog];
+	const menu = document.querySelector('.menu-layer:not(.closing) [role="menu"]');
+	if (menu) return [menu];
 	const nowPlaying = document.querySelector(".now-playing.open");
 	if (!nowPlaying) return null;
 	const drawer = document.querySelector(".queue-drawer.open");
@@ -758,7 +820,15 @@ window.addEventListener("keydown", (event) => {
 	const active = document.activeElement;
 	const modifier = event.ctrlKey || event.metaKey;
 	if (modifier && (event.key === "f" || event.key === "F")) {
+		// Always block the webview's find bar.
 		event.preventDefault();
+		if (dialogOpen()) {
+			// Only the dialog's own search field (e.g. in "Add songs") may take focus.
+			const field = document.querySelector(".modal-backdrop:not(.closing) .search-field input");
+			if (field) { field.focus(); field.select(); }
+			return;
+		}
+		if (document.querySelector(".now-playing.open")) return;
 		const search = document.getElementById("mulphine-search");
 		if (search) { search.focus(); search.select(); }
 		return;
@@ -783,7 +853,7 @@ window.addEventListener("keydown", (event) => {
 		active.click();
 		return;
 	}
-	if (dialogOpen()) return;
+	if (dialogOpen() || menuOpen()) return;
 
 	const isRange = active instanceof Element && active.tagName === "INPUT" && active.type === "range";
 	let command = null;
@@ -831,8 +901,31 @@ fn create_ctx(engine: AudioEngine) -> (Ctx, Option<StoragePaths>, Vec<String>) {
 	let backend: Arc<dyn AudioBackend> = Arc::new(engine);
 	// Restoring also drops artwork that no track uses (see `AppState::artworks_dirty`).
 	let state = AppState::from_persisted(persisted, artworks, backend);
+	let library_rev = Signal::new(state.library_rev());
+	let state = Signal::new(state);
+	// The derived views read the state with `peek` and subscribe only to the library revision (and
+	// the sort settings), so playback, queue, and volume changes never rebuild them.
+	let sort = Memo::new(move || {
+		let state = state.read();
+		(state.sort_field, state.sort_order)
+	});
+	let library = Memo::new(move || {
+		let _ = library_rev();
+		let (field, order) = sort();
+		let state = state.peek();
+		let tracks = sorted_tracks(state.tracks.values(), field, order);
+		TrackRows::new(tracks.into_iter().map(|t| Rc::new(t.clone())).collect())
+	});
+	let albums = Memo::new(move || {
+		let _ = library_rev();
+		Rc::new(state.peek().albums())
+	});
+	let artists = Memo::new(move || {
+		let _ = library_rev();
+		Rc::new(state.peek().artists())
+	});
 	let ctx = Ctx {
-		state: Signal::new(state),
+		state,
 		position: Signal::new(0.0),
 		route: Signal::new(Route::AllSongs),
 		search: Signal::new(String::new()),
@@ -842,6 +935,12 @@ fn create_ctx(engine: AudioEngine) -> (Ctx, Option<StoragePaths>, Vec<String>) {
 		now_playing_open: Signal::new(false),
 		toasts: Signal::new(Vec::new()),
 		importing: Signal::new(false),
+		library_rev,
+		library,
+		albums,
+		artists,
+		pending_volume: Signal::new(None),
+		volume_seq: CopyValue::new(0),
 		import_busy: CopyValue::new(false),
 		saver: CopyValue::new(None),
 		toast_seq: CopyValue::new(0),
@@ -1039,6 +1138,7 @@ pub fn App() -> Element {
 		document::eval(&format!(
 			"document.documentElement.dataset.theme = '{name}';\
 			 document.documentElement.style.colorScheme = '{name}';\
+			 document.documentElement.style.background = 'rgb({r}, {g}, {b})';\
 			 document.body.style.background = 'rgb({r}, {g}, {b})';",
 			name = mode.as_str(),
 		));
@@ -1093,7 +1193,7 @@ mod tests {
 		let artworks = HashMap::from([(
 			ArtworkId("a".to_owned()),
 			ArtworkAsset {
-				data_uri: String::new(),
+				data_uri: "".into(),
 				accent_rgb: [1, 2, 3],
 			},
 		)]);
