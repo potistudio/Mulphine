@@ -1,0 +1,185 @@
+//! Floating playback bar at the bottom of the window.
+
+use dioxus::prelude::*;
+
+use super::app::use_ctx;
+use super::icons;
+use super::widgets::{Artwork, Scrubber, VolumeControl};
+use crate::domain::{ArtworkId, RepeatMode};
+
+/// What the bar shows about the current track.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NowPlayingInfo {
+	pub title: String,
+	pub artist: String,
+	pub album: String,
+	pub artwork_id: Option<ArtworkId>,
+	pub duration_secs: f64,
+}
+
+/// Returns the current track's display data, re-rendering only when it changes.
+pub fn use_now_playing() -> Memo<Option<NowPlayingInfo>> {
+	let ctx = use_ctx();
+	use_memo(move || {
+		ctx.state.read().current_track().map(|track| NowPlayingInfo {
+			title: track.title.clone(),
+			artist: track.artist.clone(),
+			album: track.album.clone(),
+			artwork_id: track.artwork_id.clone(),
+			duration_secs: track.duration_secs,
+		})
+	})
+}
+
+/// Shuffle, previous, play/pause, next, and repeat buttons.
+#[component]
+pub fn TransportControls(#[props(default)] large: bool) -> Element {
+	let ctx = use_ctx();
+	let (playing, shuffled, repeat, has_track) = {
+		let state = ctx.state.read();
+		(
+			state.is_playing,
+			state.queue.shuffled,
+			state.queue.repeat,
+			state.queue.current.is_some(),
+		)
+	};
+	let size = if large { " large" } else { "" };
+	let shuffle_label = if shuffled {
+		"シャッフル：オン"
+	} else {
+		"シャッフル：オフ"
+	};
+	let repeat_label = match repeat {
+		RepeatMode::Off => "リピート：オフ",
+		RepeatMode::All => "リピート：すべて",
+		RepeatMode::One => "リピート：1曲",
+	};
+	let play_label = if playing { "一時停止" } else { "再生" };
+
+	rsx! {
+		div { class: "transport{size}",
+			button {
+				class: if shuffled { "toggle-button active" } else { "toggle-button" },
+				title: shuffle_label,
+				"aria-label": shuffle_label,
+				"aria-pressed": shuffled,
+				onclick: move |_| ctx.toggle_shuffle(),
+				{icons::shuffle()}
+			}
+			button {
+				class: "transport-button",
+				title: "前へ",
+				"aria-label": "前へ",
+				disabled: !has_track,
+				onclick: move |_| ctx.previous(),
+				{icons::prev()}
+			}
+			button {
+				class: "play-button",
+				title: play_label,
+				"aria-label": play_label,
+				disabled: !has_track,
+				onclick: move |_| ctx.toggle_play(),
+				if playing {
+					{icons::pause()}
+				} else {
+					{icons::play()}
+				}
+			}
+			button {
+				class: "transport-button",
+				title: "次へ",
+				"aria-label": "次へ",
+				disabled: !has_track,
+				onclick: move |_| ctx.next(),
+				{icons::next()}
+			}
+			button {
+				class: if repeat == RepeatMode::Off { "toggle-button" } else { "toggle-button active" },
+				title: repeat_label,
+				"aria-label": repeat_label,
+				onclick: move |_| ctx.cycle_repeat(),
+				if repeat == RepeatMode::One {
+					{icons::repeat_one()}
+				} else {
+					{icons::repeat()}
+				}
+			}
+		}
+	}
+}
+
+#[component]
+pub fn PlayerBar() -> Element {
+	let ctx = use_ctx();
+	let info = use_now_playing();
+	let queued = use_memo(move || {
+		let state = ctx.state.read();
+		state.queue.up_next.len() + state.queue.upcoming.len()
+	});
+	let queue_open = (ctx.queue_open)();
+	let info = info();
+	let duration = info.as_ref().map_or(0.0, |i| i.duration_secs);
+	let artwork_id = info.as_ref().and_then(|i| i.artwork_id.clone());
+	let has_track = info.is_some();
+	let open_now_playing = move |_| {
+		if has_track {
+			let mut open = ctx.now_playing_open;
+			open.set(true);
+		}
+	};
+
+	rsx! {
+		footer { class: "player-bar glass", "aria-label": "プレーヤー",
+			div { class: "pb-left",
+				button {
+					class: "pb-artwork",
+					title: "再生中の曲を表示",
+					"aria-label": "再生中の曲を表示",
+					disabled: !has_track,
+					onclick: open_now_playing,
+					Artwork { artwork_id, class: "small" }
+				}
+				div { class: "pb-meta",
+					if let Some(info) = &info {
+						div { class: "pb-title ellipsis", onclick: open_now_playing, "{info.title}" }
+						div { class: "pb-subtitle ellipsis", "{info.artist} — {info.album}" }
+					} else {
+						div { class: "pb-title idle", "再生していません" }
+						div { class: "pb-subtitle", "曲を選んで再生しましょう" }
+					}
+				}
+			}
+			div { class: "pb-center",
+				TransportControls {}
+				Scrubber { duration, class: "compact" }
+			}
+			div { class: "pb-right",
+				button {
+					class: "icon-button",
+					title: "フルスクリーンプレーヤー",
+					"aria-label": "フルスクリーンプレーヤーを開く",
+					disabled: !has_track,
+					onclick: open_now_playing,
+					{icons::expand()}
+				}
+				button {
+					class: if queue_open { "icon-button with-badge active" } else { "icon-button with-badge" },
+					title: "次に再生",
+					"aria-label": "キューを表示",
+					"aria-pressed": queue_open,
+					onclick: move |_| {
+						let mut open = ctx.queue_open;
+						open.toggle();
+					},
+					{icons::queue()}
+					if queued() > 0 {
+						span { class: "badge", "{queued}" }
+					}
+				}
+				VolumeControl {}
+			}
+		}
+	}
+}

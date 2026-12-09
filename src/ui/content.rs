@@ -1,0 +1,727 @@
+//! Main content area: library pages, detail pages, search results, and empty states.
+
+use std::rc::Rc;
+
+use dioxus::prelude::*;
+
+use super::app::{Modal, Route, use_ctx};
+use super::icons;
+use super::widgets::{
+	Artwork, PlaylistSlot, RowLead, TrackListHeader, TrackRow, album_key, artist_key, summary_line, use_drag_state,
+};
+use crate::domain::{AlbumSummary, ArtistSummary, ArtworkId, PlaylistId, SortField, SortOrder, Track, TrackId};
+
+/// Sort options of the song list, in display order.
+const SORT_OPTIONS: [(SortField, &str); 5] = [
+	(SortField::AddedAt, "追加日"),
+	(SortField::Title, "曲名"),
+	(SortField::Artist, "アーティスト"),
+	(SortField::Album, "アルバム"),
+	(SortField::Duration, "再生時間"),
+];
+
+/// Maximum number of albums shown in search results.
+const SEARCH_ALBUM_LIMIT: usize = 12;
+
+/// The scrollable content area. Changing page remounts it, which replays the enter transition
+/// and resets the scroll position.
+#[component]
+pub fn Content() -> Element {
+	let ctx = use_ctx();
+	let route = ctx.route.read().clone();
+	let query = ctx.search.read().trim().to_owned();
+	let library_empty = use_memo(move || ctx.state.read().tracks.is_empty());
+	let view_key = if query.is_empty() {
+		format!("{route:?}")
+	} else {
+		"search".to_owned()
+	};
+
+	rsx! {
+		div { key: "{view_key}", class: "content scroll",
+			div { class: "view",
+				if !query.is_empty() {
+					SearchResults { query }
+				} else if library_empty() && !matches!(route, Route::PlaylistDetail(_)) {
+					EmptyLibrary {}
+				} else {
+					{
+						match route {
+							Route::AllSongs => rsx! {
+								AllSongs {}
+							},
+							Route::Albums => rsx! {
+								Albums {}
+							},
+							Route::AlbumDetail(key) => rsx! {
+								AlbumDetail { album: key }
+							},
+							Route::Artists => rsx! {
+								Artists {}
+							},
+							Route::ArtistDetail(key) => rsx! {
+								ArtistDetail { artist: key }
+							},
+							Route::PlaylistDetail(id) => rsx! {
+								PlaylistDetail { id }
+							},
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+/// "Play" and "Shuffle" buttons for a list of tracks.
+#[component]
+fn PlayButtons(
+	ids: Vec<TrackId>,
+	#[props(default = "再生".to_owned(), into)] play_label: String,
+	#[props(default = "シャッフル".to_owned(), into)] shuffle_label: String,
+) -> Element {
+	let ctx = use_ctx();
+	let disabled = ids.is_empty();
+	let shuffle_ids = ids.clone();
+	rsx! {
+		button {
+			class: "button primary",
+			disabled,
+			onclick: move |_| ctx.play_all(&ids),
+			{icons::play()}
+			span { "{play_label}" }
+		}
+		button {
+			class: "button secondary",
+			disabled,
+			onclick: move |_| ctx.shuffle_all(&shuffle_ids),
+			{icons::shuffle()}
+			span { "{shuffle_label}" }
+		}
+	}
+}
+
+/// Back link shown above detail pages.
+#[component]
+fn BackLink(label: String, to: Route) -> Element {
+	let ctx = use_ctx();
+	rsx! {
+		button {
+			class: "back-link",
+			onclick: move |_| ctx.navigate(to.clone()),
+			{icons::chevron_left()}
+			span { "{label}" }
+		}
+	}
+}
+
+/// Rows of a plain (non-reorderable) track list that plays `tracks` as its context.
+#[component]
+fn TrackList(
+	tracks: Vec<Track>,
+	#[props(default = true)] show_album: bool,
+	#[props(default)] numbered: bool,
+) -> Element {
+	let ctx = use_ctx();
+	let (current, playing) = {
+		let state = ctx.state.read();
+		(state.queue.current, state.is_playing)
+	};
+	let ids: Rc<Vec<TrackId>> = Rc::new(tracks.iter().map(|t| t.id).collect());
+	rsx! {
+		div { class: "track-table", role: "table",
+			TrackListHeader { show_album }
+			for (index , track) in tracks.into_iter().enumerate() {
+				TrackRow {
+					key: "{track.id.0}",
+					lead: if numbered { RowLead::Number(track.track_number.map_or(index + 1, |n| n as usize)) } else { RowLead::Artwork },
+					show_album,
+					is_current: current == Some(track.id),
+					is_playing: playing && current == Some(track.id),
+					on_play: {
+						let ids = Rc::clone(&ids);
+						move |_| ctx.play_list(&ids, index)
+					},
+					track,
+				}
+			}
+		}
+	}
+}
+
+/// Every song in the library.
+#[component]
+fn AllSongs() -> Element {
+	let ctx = use_ctx();
+	let (tracks, sort_field, sort_order) = {
+		let state = ctx.state.read();
+		let tracks: Vec<Track> = state.sorted_library().into_iter().cloned().collect();
+		(tracks, state.sort_field, state.sort_order)
+	};
+	let total: f64 = tracks.iter().map(|t| t.duration_secs.max(0.0)).sum();
+	let summary = summary_line(tracks.len(), total);
+	let ids: Vec<TrackId> = tracks.iter().map(|t| t.id).collect();
+
+	rsx! {
+		header { class: "page-header",
+			div { class: "page-heading",
+				h1 { class: "page-title", "すべての曲" }
+				p { class: "page-subtitle", "{summary}" }
+			}
+			div { class: "page-actions",
+				PlayButtons { ids, play_label: "すべて再生", shuffle_label: "シャッフル再生" }
+			}
+		}
+		div { class: "sort-bar", role: "group", "aria-label": "並べ替え",
+			span { class: "sort-label", "並べ替え" }
+			for (field , label) in SORT_OPTIONS {
+				button {
+					class: if field == sort_field { "sort-pill active" } else { "sort-pill" },
+					"aria-pressed": field == sort_field,
+					onclick: move |_| ctx.update(|s| s.set_sort(field)),
+					span { "{label}" }
+					if field == sort_field {
+						span { class: "sort-direction",
+							if sort_order == SortOrder::Asc {
+								{icons::arrow_up()}
+							} else {
+								{icons::arrow_down()}
+							}
+						}
+					}
+				}
+			}
+		}
+		TrackList { tracks }
+	}
+}
+
+/// Album card in a grid.
+#[component]
+fn AlbumCard(album: AlbumSummary) -> Element {
+	let ctx = use_ctx();
+	let route = Route::AlbumDetail(album_key(&album.title, &album.artist));
+	let ids = album.track_ids.clone();
+	rsx! {
+		div {
+			class: "album-card",
+			role: "button",
+			tabindex: "0",
+			title: "{album.title}",
+			onclick: move |_| ctx.navigate(route.clone()),
+			div { class: "album-cover",
+				Artwork { artwork_id: album.artwork_id.clone(), class: "cover" }
+				button {
+					class: "cover-play",
+					title: "再生",
+					"aria-label": "{album.title}を再生",
+					onclick: move |event| {
+						event.stop_propagation();
+						ctx.play_all(&ids);
+					},
+					{icons::play()}
+				}
+			}
+			div { class: "card-title ellipsis", "{album.title}" }
+			div { class: "card-subtitle ellipsis", "{album.artist}" }
+		}
+	}
+}
+
+/// Grid of every album.
+#[component]
+fn Albums() -> Element {
+	let ctx = use_ctx();
+	let albums = use_memo(move || ctx.state.read().albums());
+	let count = albums.read().len();
+	rsx! {
+		header { class: "page-header",
+			div { class: "page-heading",
+				h1 { class: "page-title", "アルバム" }
+				p { class: "page-subtitle", "{count}枚" }
+			}
+		}
+		div { class: "card-grid",
+			for album in albums() {
+				AlbumCard { key: "{album_key(&album.title, &album.artist)}", album }
+			}
+		}
+	}
+}
+
+/// One album with its track list.
+#[component]
+fn AlbumDetail(album: String) -> Element {
+	let ctx = use_ctx();
+	let found = {
+		let state = ctx.state.read();
+		state
+			.albums()
+			.into_iter()
+			.find(|a| album_key(&a.title, &a.artist) == album)
+			.map(|summary| {
+				let tracks: Vec<Track> = summary
+					.track_ids
+					.iter()
+					.filter_map(|id| state.tracks.get(id))
+					.cloned()
+					.collect();
+				(summary, tracks)
+			})
+	};
+	let Some((summary, tracks)) = found else {
+		return rsx! {
+			NotFound { message: "このアルバムはライブラリにありません", back: Route::Albums, back_label: "アルバム" }
+		};
+	};
+	let artist_route = Route::ArtistDetail(artist_key(
+		tracks.first().map_or(summary.artist.as_str(), |t| t.artist.as_str()),
+	));
+	let meta = summary_line(tracks.len(), summary.total_duration_secs);
+
+	rsx! {
+		BackLink { label: "アルバム", to: Route::Albums }
+		section { class: "detail-hero",
+			Artwork { artwork_id: summary.artwork_id.clone(), class: "hero-cover" }
+			div { class: "hero-info",
+				span { class: "eyebrow", "アルバム" }
+				h1 { class: "hero-title", "{summary.title}" }
+				button {
+					class: "hero-artist link",
+					onclick: move |_| ctx.navigate(artist_route.clone()),
+					"{summary.artist}"
+				}
+				p { class: "hero-meta", "{meta}" }
+				div { class: "hero-actions",
+					PlayButtons { ids: summary.track_ids.clone() }
+				}
+			}
+		}
+		TrackList { tracks, show_album: false, numbered: true }
+	}
+}
+
+/// Artist card in a grid.
+#[component]
+fn ArtistCard(artist: ArtistSummary) -> Element {
+	let ctx = use_ctx();
+	let route = Route::ArtistDetail(artist_key(&artist.name));
+	let meta = format!("{}枚のアルバム・{}曲", artist.album_count, artist.track_ids.len());
+	rsx! {
+		div {
+			class: "artist-card",
+			role: "button",
+			tabindex: "0",
+			title: "{artist.name}",
+			onclick: move |_| ctx.navigate(route.clone()),
+			Artwork { artwork_id: artist.artwork_id.clone(), class: "round" }
+			div { class: "card-title ellipsis", "{artist.name}" }
+			div { class: "card-subtitle ellipsis", "{meta}" }
+		}
+	}
+}
+
+/// Grid of every artist.
+#[component]
+fn Artists() -> Element {
+	let ctx = use_ctx();
+	let artists = use_memo(move || ctx.state.read().artists());
+	let count = artists.read().len();
+	rsx! {
+		header { class: "page-header",
+			div { class: "page-heading",
+				h1 { class: "page-title", "アーティスト" }
+				p { class: "page-subtitle", "{count}人" }
+			}
+		}
+		div { class: "card-grid artists",
+			for artist in artists() {
+				ArtistCard { key: "{artist_key(&artist.name)}", artist }
+			}
+		}
+	}
+}
+
+/// Tracks of one album inside an artist page.
+#[derive(Clone, Debug, PartialEq)]
+struct AlbumGroup {
+	title: String,
+	artwork_id: Option<ArtworkId>,
+	route: Route,
+	tracks: Vec<Track>,
+	/// Position of the first track in the artist's play order.
+	offset: usize,
+}
+
+/// One artist, with tracks grouped by album.
+#[component]
+fn ArtistDetail(artist: String) -> Element {
+	let ctx = use_ctx();
+	let found = {
+		let state = ctx.state.read();
+		state
+			.artists()
+			.into_iter()
+			.find(|a| artist_key(&a.name) == artist)
+			.map(|summary| {
+				let tracks: Vec<Track> = summary
+					.track_ids
+					.iter()
+					.filter_map(|id| state.tracks.get(id))
+					.cloned()
+					.collect();
+				(summary, tracks, state.queue.current, state.is_playing)
+			})
+	};
+	let Some((summary, tracks, current, playing)) = found else {
+		return rsx! {
+			NotFound { message: "このアーティストはライブラリにありません", back: Route::Artists, back_label: "アーティスト" }
+		};
+	};
+
+	let mut groups: Vec<AlbumGroup> = Vec::new();
+	for (index, track) in tracks.iter().enumerate() {
+		let key = album_key(&track.album, track.display_album_artist());
+		match groups.last_mut() {
+			Some(group) if group.route == Route::AlbumDetail(key.clone()) => {
+				if group.artwork_id.is_none() {
+					group.artwork_id.clone_from(&track.artwork_id);
+				}
+				group.tracks.push(track.clone());
+			}
+			_ => groups.push(AlbumGroup {
+				title: track.album.clone(),
+				artwork_id: track.artwork_id.clone(),
+				route: Route::AlbumDetail(key),
+				tracks: vec![track.clone()],
+				offset: index,
+			}),
+		}
+	}
+	let total: f64 = tracks.iter().map(|t| t.duration_secs.max(0.0)).sum();
+	let meta = format!(
+		"{}枚のアルバム・{}",
+		summary.album_count,
+		summary_line(tracks.len(), total)
+	);
+	let ids: Rc<Vec<TrackId>> = Rc::new(summary.track_ids.clone());
+
+	rsx! {
+		BackLink { label: "アーティスト", to: Route::Artists }
+		section { class: "detail-hero",
+			Artwork { artwork_id: summary.artwork_id.clone(), class: "hero-cover round" }
+			div { class: "hero-info",
+				span { class: "eyebrow", "アーティスト" }
+				h1 { class: "hero-title", "{summary.name}" }
+				p { class: "hero-meta", "{meta}" }
+				div { class: "hero-actions",
+					PlayButtons { ids: summary.track_ids.clone() }
+				}
+			}
+		}
+		for group in groups {
+			section { key: "{group.title}-{group.offset}", class: "album-group",
+				div { class: "album-group-header",
+					Artwork { artwork_id: group.artwork_id.clone(), class: "group-cover" }
+					button {
+						class: "album-group-title link",
+						onclick: {
+							let route = group.route.clone();
+							move |_| ctx.navigate(route.clone())
+						},
+						"{group.title}"
+					}
+				}
+				div { class: "track-table", role: "table",
+					for (index , track) in group.tracks.iter().enumerate() {
+						TrackRow {
+							key: "{track.id.0}",
+							lead: RowLead::Number(track.track_number.map_or(index + 1, |n| n as usize)),
+							show_album: false,
+							is_current: current == Some(track.id),
+							is_playing: playing && current == Some(track.id),
+							on_play: {
+								let ids = Rc::clone(&ids);
+								let position = group.offset + index;
+								move |_| ctx.play_list(&ids, position)
+							},
+							track: track.clone(),
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+/// Up to four distinct artworks of a playlist, shown as a 2×2 collage.
+#[component]
+fn PlaylistMosaic(artworks: Vec<ArtworkId>) -> Element {
+	rsx! {
+		if artworks.len() >= 4 {
+			div { class: "artwork hero-cover mosaic",
+				for id in artworks.into_iter().take(4) {
+					Artwork { key: "{id.0}", artwork_id: Some(id), class: "tile" }
+				}
+			}
+		} else if let Some(first) = artworks.into_iter().next() {
+			Artwork { artwork_id: Some(first), class: "hero-cover" }
+		} else {
+			div { class: "artwork hero-cover",
+				div { class: "artwork-placeholder playlist", {icons::playlist()} }
+			}
+		}
+	}
+}
+
+/// A playlist with reorderable tracks.
+#[component]
+fn PlaylistDetail(id: PlaylistId) -> Element {
+	let ctx = use_ctx();
+	let drag = use_drag_state();
+	let found = {
+		let state = ctx.state.read();
+		state.playlists.get(id).map(|playlist| {
+			let tracks: Vec<Track> = playlist
+				.track_ids
+				.iter()
+				.filter_map(|track_id| state.tracks.get(track_id))
+				.cloned()
+				.collect();
+			(
+				playlist.name.clone(),
+				playlist.description.clone(),
+				tracks,
+				state.queue.current,
+				state.is_playing,
+			)
+		})
+	};
+	let Some((name, description, tracks, current, playing)) = found else {
+		return rsx! {
+			NotFound { message: "このプレイリストは見つかりません", back: Route::AllSongs, back_label: "すべての曲" }
+		};
+	};
+
+	let mut artworks: Vec<ArtworkId> = Vec::new();
+	for artwork_id in tracks.iter().filter_map(|t| t.artwork_id.as_ref()) {
+		if !artworks.contains(artwork_id) {
+			artworks.push(artwork_id.clone());
+			if artworks.len() == 4 {
+				break;
+			}
+		}
+	}
+	let total: f64 = tracks.iter().map(|t| t.duration_secs.max(0.0)).sum();
+	let meta = summary_line(tracks.len(), total);
+	let ids: Vec<TrackId> = tracks.iter().map(|t| t.id).collect();
+	let shared_ids = Rc::new(ids.clone());
+	let len = tracks.len();
+	let drop_target = drag.target();
+
+	rsx! {
+		section { class: "detail-hero",
+			PlaylistMosaic { artworks }
+			div { class: "hero-info",
+				span { class: "eyebrow", "プレイリスト" }
+				h1 {
+					class: "hero-title editable",
+					title: "クリックして編集",
+					onclick: move |_| ctx.open_modal(Modal::EditPlaylist(id)),
+					"{name}"
+				}
+				if description.is_empty() {
+					p {
+						class: "hero-description placeholder",
+						onclick: move |_| ctx.open_modal(Modal::EditPlaylist(id)),
+						"説明を追加"
+					}
+				} else {
+					p {
+						class: "hero-description",
+						onclick: move |_| ctx.open_modal(Modal::EditPlaylist(id)),
+						"{description}"
+					}
+				}
+				p { class: "hero-meta", "{meta}" }
+				div { class: "hero-actions",
+					PlayButtons { ids }
+					button {
+						class: "button secondary",
+						onclick: move |_| ctx.open_modal(Modal::AddSongs(id)),
+						{icons::plus()}
+						span { "曲を追加" }
+					}
+					button {
+						class: "button icon-only",
+						title: "編集",
+						"aria-label": "プレイリストを編集",
+						onclick: move |_| ctx.open_modal(Modal::EditPlaylist(id)),
+						{icons::edit()}
+					}
+					button {
+						class: "button icon-only danger",
+						title: "削除",
+						"aria-label": "プレイリストを削除",
+						onclick: move |_| ctx.open_modal(Modal::DeletePlaylist(id)),
+						{icons::trash()}
+					}
+				}
+			}
+		}
+		if tracks.is_empty() {
+			div { class: "empty-state compact",
+				div { class: "empty-icon", {icons::playlist()} }
+				h2 { "このプレイリストには曲がありません" }
+				p { "ライブラリから曲を選んで追加しましょう。" }
+				button {
+					class: "button primary",
+					onclick: move |_| ctx.open_modal(Modal::AddSongs(id)),
+					{icons::plus()}
+					span { "曲を追加" }
+				}
+			}
+		} else {
+			div { class: "track-table", role: "table",
+				TrackListHeader { reorderable: true }
+				for (index , track) in tracks.into_iter().enumerate() {
+					TrackRow {
+						key: "{track.id.0}",
+						lead: RowLead::Artwork,
+						is_current: current == Some(track.id),
+						is_playing: playing && current == Some(track.id),
+						slot: PlaylistSlot {
+							playlist_id: id,
+							index,
+							len,
+							drag,
+						},
+						drop_target: drop_target == Some(index),
+						on_play: {
+							let ids = Rc::clone(&shared_ids);
+							move |_| ctx.play_list(&ids, index)
+						},
+						track,
+					}
+				}
+			}
+		}
+	}
+}
+
+/// Search results across title, artist, and album.
+#[component]
+fn SearchResults(query: String) -> Element {
+	let ctx = use_ctx();
+	let (tracks, albums) = {
+		let state = ctx.state.read();
+		let tracks: Vec<Track> = state
+			.sorted_library()
+			.into_iter()
+			.filter(|t| t.matches_query(&query))
+			.cloned()
+			.collect();
+		let needle = query.to_lowercase();
+		let albums: Vec<AlbumSummary> = state
+			.albums()
+			.into_iter()
+			.filter(|a| a.title.to_lowercase().contains(&needle) || a.artist.to_lowercase().contains(&needle))
+			.take(SEARCH_ALBUM_LIMIT)
+			.collect();
+		(tracks, albums)
+	};
+	let song_count = tracks.len();
+
+	rsx! {
+		header { class: "page-header",
+			div { class: "page-heading",
+				h1 { class: "page-title", "検索結果" }
+				p { class: "page-subtitle", "「{query}」" }
+			}
+		}
+		if tracks.is_empty() && albums.is_empty() {
+			div { class: "empty-state compact",
+				div { class: "empty-icon", {icons::search()} }
+				h2 { "一致する項目はありません" }
+				p { "別のキーワードで検索してみてください。" }
+				button {
+					class: "button secondary",
+					onclick: move |_| {
+						let mut search = ctx.search;
+						search.set(String::new());
+					},
+					span { "検索をクリア" }
+				}
+			}
+		} else {
+			if !albums.is_empty() {
+				h2 { class: "section-title", "アルバム" }
+				div { class: "card-grid compact",
+					for album in albums {
+						AlbumCard { key: "{album_key(&album.title, &album.artist)}", album }
+					}
+				}
+			}
+			if !tracks.is_empty() {
+				h2 { class: "section-title", "曲（{song_count}）" }
+				TrackList { tracks }
+			}
+		}
+	}
+}
+
+/// Shown when a detail page refers to something that no longer exists.
+#[component]
+fn NotFound(message: String, back: Route, back_label: String) -> Element {
+	rsx! {
+		BackLink { label: back_label, to: back }
+		div { class: "empty-state compact",
+			div { class: "empty-icon", {icons::disc()} }
+			h2 { "{message}" }
+		}
+	}
+}
+
+/// Welcome card shown while the library is empty.
+#[component]
+fn EmptyLibrary() -> Element {
+	let ctx = use_ctx();
+	let importing = (ctx.importing)();
+	rsx! {
+		div { class: "empty-state welcome",
+			div { class: "welcome-card",
+				div { class: "welcome-icon", {icons::music_note()} }
+				h1 { "Mulphine へようこそ" }
+				p {
+					"お手持ちの音楽ファイルを追加して、"
+					br {}
+					"あなただけのライブラリを作りましょう。"
+				}
+				div { class: "welcome-actions",
+					button {
+						class: "button primary large",
+						disabled: importing,
+						onclick: move |_| ctx.import_files(),
+						{icons::file_audio()}
+						span { "ファイルを追加" }
+					}
+					button {
+						class: "button secondary large",
+						disabled: importing,
+						onclick: move |_| ctx.import_folder(),
+						{icons::folder()}
+						span { "フォルダを追加" }
+					}
+				}
+				if importing {
+					p { class: "welcome-hint loading",
+						span { class: "spinner" }
+						"読み込み中…"
+					}
+				} else {
+					p { class: "welcome-hint", "MP3・AAC・ALAC・FLAC・WAV・AIFF・Ogg Vorbis に対応しています" }
+				}
+			}
+		}
+	}
+}

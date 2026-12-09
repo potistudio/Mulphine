@@ -6,8 +6,10 @@
 //! - [`audio`]: metadata scanning and the playback engine.
 //! - [`storage`]: JSON persistence of the library and settings.
 //! - [`state`]: application state that ties the layers together for the UI.
+//! - [`ui`]: the Dioxus desktop user interface.
 
 pub mod audio;
 pub mod domain;
 pub mod state;
 pub mod storage;
+pub mod ui;
