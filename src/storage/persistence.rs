@@ -587,13 +587,15 @@ mod tests {
 
 	#[test]
 	fn default_location_uses_project_dirs() {
+		// ProjectDirs lowercases the application name on Linux (~/.local/share/mulphine).
+		let mentions_app = |path: &Path| path.to_string_lossy().to_lowercase().contains("mulphine");
 		if let Some(paths) = StoragePaths::default_location() {
 			assert!(paths.state_file.ends_with(STATE_FILE_NAME));
-			assert!(paths.state_file.to_string_lossy().contains("Mulphine"));
+			assert!(mentions_app(&paths.state_file));
 		}
 		if let Some(log) = StoragePaths::default_crash_log() {
 			assert!(log.ends_with(CRASH_LOG_FILE_NAME));
-			assert!(log.to_string_lossy().contains("Mulphine"));
+			assert!(mentions_app(&log));
 		}
 	}
 }

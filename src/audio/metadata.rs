@@ -105,12 +105,12 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 }
 
 fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-	if cfg!(windows) {
-		if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-			let bytes = rest.as_bytes();
-			if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-				return PathBuf::from(rest);
-			}
+	if cfg!(windows)
+		&& let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+	{
+		let bytes = rest.as_bytes();
+		if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+			return PathBuf::from(rest);
 		}
 	}
 	path

@@ -430,10 +430,10 @@ impl Worker {
 					self.finished_event = None;
 					// Also remembered for a finished track, so a later seek reloads it paused.
 					loaded.paused = true;
-					if !loaded.finished {
-						if let Some(sink) = &loaded.sink {
-							sink.pause();
-						}
+					if !loaded.finished
+						&& let Some(sink) = &loaded.sink
+					{
+						sink.pause();
 					}
 				}
 			}
@@ -508,10 +508,10 @@ impl Worker {
 			self.load(request);
 			return;
 		}
-		if let Some(sink) = &loaded.sink {
-			if let Err(err) = sink.try_seek(position) {
-				self.last_error = Some(format!("シークできませんでした: {err}"));
-			}
+		if let Some(sink) = &loaded.sink
+			&& let Err(err) = sink.try_seek(position)
+		{
+			self.last_error = Some(format!("シークできませんでした: {err}"));
 		}
 	}
 
@@ -557,10 +557,10 @@ impl Worker {
 			sink.pause();
 			sink.append(source);
 			self.last_error = None;
-			if !start.is_zero() {
-				if let Err(err) = sink.try_seek(start) {
-					self.last_error = Some(format!("シークできませんでした: {err}"));
-				}
+			if !start.is_zero()
+				&& let Err(err) = sink.try_seek(start)
+			{
+				self.last_error = Some(format!("シークできませんでした: {err}"));
 			}
 			if !paused {
 				sink.play();

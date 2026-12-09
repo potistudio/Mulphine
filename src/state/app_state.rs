@@ -695,7 +695,10 @@ mod tests {
 	#[test]
 	fn import_deduplicates_by_normalized_path() {
 		let dir = tempfile::tempdir().unwrap();
-		let file = dir.path().join("song.wav");
+		// Imports from `scan_paths` are already canonical. The temp dir itself may not be (`/var` is a
+		// symlink to `/private/var` on macOS, and Windows may use 8.3 short names), so resolve it first.
+		let root = normalize_path(dir.path());
+		let file = root.join("song.wav");
 		std::fs::write(&file, b"x").unwrap();
 		let asset = ArtworkAsset {
 			data_uri: "data:".into(),
@@ -712,9 +715,9 @@ mod tests {
 
 		// Same file through a non-canonical path, plus a duplicate inside the same batch.
 		let mut again = track("Song", "A", "B");
-		again.path = dir.path().join(".").join("song.wav");
+		again.path = root.join(".").join("song.wav");
 		let mut other = track("Other", "A", "B");
-		other.path = dir.path().join("other.wav");
+		other.path = root.join("other.wav");
 		let mut other_again = other.clone();
 		other_again.id = TrackId::random();
 		let report = state.import_tracks(vec![(again, None), (other, None), (other_again, None)]);
