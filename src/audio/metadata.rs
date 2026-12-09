@@ -44,7 +44,7 @@ pub enum MetadataError {
 	/// The file could not be opened or read.
 	Io(std::io::Error),
 	/// The file could not be parsed as a supported audio container.
-	Tag(lofty::error::LoftyError),
+	Tag(lofty::error::FileParseError),
 	/// The embedded picture could not be decoded or re-encoded.
 	Image(image::ImageError),
 }
@@ -75,8 +75,8 @@ impl From<std::io::Error> for MetadataError {
 	}
 }
 
-impl From<lofty::error::LoftyError> for MetadataError {
-	fn from(err: lofty::error::LoftyError) -> Self {
+impl From<lofty::error::FileParseError> for MetadataError {
+	fn from(err: lofty::error::FileParseError) -> Self {
 		Self::Tag(err)
 	}
 }
@@ -170,7 +170,7 @@ pub fn read_track_metadata(path: &Path) -> Result<(Track, Option<(ArtworkId, Art
 		.unwrap_or_else(|| UNKNOWN_TITLE.to_owned());
 	let artist = first_text(&tags, |t| non_empty(t.artist())).unwrap_or_else(|| UNKNOWN_ARTIST.to_owned());
 	let album = first_text(&tags, |t| non_empty(t.album())).unwrap_or_else(|| UNKNOWN_ALBUM.to_owned());
-	let album_artist = first_text(&tags, |t| non_empty(t.get_string(&ItemKey::AlbumArtist)));
+	let album_artist = first_text(&tags, |t| non_empty(t.get_string(ItemKey::AlbumArtist)));
 	let track_number = tags.iter().find_map(|t| t.track());
 	let disc_number = tags.iter().find_map(|t| t.disk());
 
@@ -481,8 +481,8 @@ pub(crate) mod tests {
 	fn front_cover_is_preferred_over_other_pictures() {
 		use lofty::tag::TagType;
 
-		let back = Picture::new_unchecked(PictureType::CoverBack, None, None, vec![2, 2]);
-		let front = Picture::new_unchecked(PictureType::CoverFront, None, None, vec![1, 1]);
+		let back = Picture::unchecked(vec![2, 2]).pic_type(PictureType::CoverBack).build();
+		let front = Picture::unchecked(vec![1, 1]).pic_type(PictureType::CoverFront).build();
 		let mut tag = Tag::new(TagType::Ape);
 		tag.push_picture(back.clone());
 		tag.push_picture(front);

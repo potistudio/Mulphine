@@ -1,6 +1,6 @@
 //! Audio playback on a dedicated worker thread.
 //!
-//! `rodio::OutputStream` is not `Send`, so the worker thread creates and owns it for its whole
+//! `rodio::MixerDeviceSink` is not `Send`, so the worker thread creates and owns it for its whole
 //! lifetime. The rest of the application talks to the worker through an [`AudioEngine`] handle,
 //! which sends [`AudioCommand`]s over a channel and reads the latest [`AudioSnapshot`].
 
@@ -16,7 +16,7 @@ use std::time::Duration;
 use lofty::config::ParseOptions;
 use lofty::file::AudioFile;
 use lofty::probe::Probe;
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
 use crate::domain::TrackId;
 
@@ -266,10 +266,9 @@ pub fn coalesce_commands(mut batch: Vec<AudioCommand>) -> Vec<AudioCommand> {
 		.collect()
 }
 
-/// The output device. Both parts must stay alive together on the worker thread.
+/// The output device. It must stay alive on the worker thread while players are connected to it.
 struct Output {
-	_stream: OutputStream,
-	handle: OutputStreamHandle,
+	sink: MixerDeviceSink,
 }
 
 /// The track currently loaded in the worker.
@@ -278,9 +277,9 @@ struct Loaded {
 	track_id: TrackId,
 	playback_id: u64,
 	duration: Option<Duration>,
-	/// Present while audio output is available. A fresh sink is created for every load so that
-	/// `get_pos()` restarts at zero (rodio 0.20 keeps growing it after the end of a reused sink).
-	sink: Option<Sink>,
+	/// Present while audio output is available. A fresh player is created for every load so that
+	/// `get_pos()` restarts at zero (it keeps growing after the end of a reused player).
+	sink: Option<Player>,
 	paused: bool,
 	finished: bool,
 }
@@ -311,14 +310,12 @@ struct Worker {
 impl Worker {
 	fn new(open_device: bool, snapshot: Arc<Mutex<AudioSnapshot>>) -> Self {
 		let (output, last_error) = if open_device {
-			match OutputStream::try_default() {
-				Ok((stream, handle)) => (
-					Some(Output {
-						_stream: stream,
-						handle,
-					}),
-					None,
-				),
+			match DeviceSinkBuilder::open_default_sink() {
+				Ok(mut sink) => {
+					// The worker drops the device on shutdown on purpose; the drop message is noise.
+					sink.log_on_drop(false);
+					(Some(Output { sink }), None)
+				}
 				Err(err) => (None, Some(format!("オーディオ出力デバイスを開けませんでした: {err}"))),
 			}
 		} else {
@@ -550,17 +547,10 @@ impl Worker {
 		};
 		let duration = duration.or_else(|| probe_duration(&path));
 
-		let sink = match &self.output {
-			Some(output) => match Sink::try_new(&output.handle) {
-				Ok(sink) => Some(sink),
-				Err(err) => {
-					self.last_error = Some(format!("再生を開始できませんでした: {err}"));
-					self.finished_event = Some(failed);
-					return;
-				}
-			},
-			None => None,
-		};
+		let sink = self
+			.output
+			.as_ref()
+			.map(|output| Player::connect_new(output.sink.mixer()));
 		if let Some(sink) = &sink {
 			sink.set_volume(self.effective_volume());
 			// Appending while paused and seeking before `play` keeps the start silent.
@@ -592,7 +582,7 @@ impl Worker {
 		let Some(loaded) = self.loaded.as_mut() else {
 			return;
 		};
-		let ended = loaded.sink.as_ref().is_some_and(Sink::empty);
+		let ended = loaded.sink.as_ref().is_some_and(Player::empty);
 		if ended && !loaded.paused && !loaded.finished {
 			loaded.finished = true;
 			self.finished_event = Some(TrackFinished {
@@ -642,8 +632,8 @@ impl Worker {
 
 /// Reads the duration from the container headers.
 ///
-/// `Source::total_duration` is not used because rodio 0.20's Symphonia decoder computes the
-/// fractional part incorrectly (0.2 s is reported as 5 ns).
+/// `Source::total_duration` is not used because the Symphonia decoder does not report it for every
+/// container, while the headers are cheap to read.
 fn probe_duration(path: &Path) -> Option<Duration> {
 	let options = ParseOptions::new().read_tags(false).read_cover_art(false);
 	let file = Probe::open(path)
@@ -659,8 +649,8 @@ fn probe_duration(path: &Path) -> Option<Duration> {
 /// Opens and decodes an audio file.
 fn open_source(path: &Path) -> Result<Decoder<BufReader<File>>, String> {
 	let file = File::open(path).map_err(|err| format!("ファイルを開けませんでした（{}）: {err}", path.display()))?;
-	Decoder::new(BufReader::new(file))
-		.map_err(|err| format!("音声ファイルを読み込めませんでした（{}）: {err}", path.display()))
+	// `TryFrom<File>` records the byte length, which the decoder needs to seek backward.
+	Decoder::try_from(file).map_err(|err| format!("音声ファイルを読み込めませんでした（{}）: {err}", path.display()))
 }
 
 #[cfg(test)]
