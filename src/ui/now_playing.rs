@@ -12,7 +12,6 @@ use super::widgets::{Artwork, Scrubber, VolumeControl};
 pub fn NowPlaying() -> Element {
 	let ctx = use_ctx();
 	let info = use_now_playing();
-	let playing = use_memo(move || ctx.state.read().is_playing);
 	let open = (ctx.now_playing_open)();
 	let queue_open = (ctx.queue_open)();
 	let queued = use_queue_count();
@@ -26,15 +25,10 @@ pub fn NowPlaying() -> Element {
 	};
 	let duration = info.as_ref().map_or(0.0, |i| i.duration_secs);
 	let artwork_id = info.as_ref().and_then(|i| i.artwork_id.clone());
-	let class = format!(
-		"now-playing{}{}",
-		if open { " open" } else { "" },
-		if playing() { " playing" } else { "" },
-	);
 
 	rsx! {
 		section {
-			class,
+			class: if open { "now-playing open" } else { "now-playing" },
 			role: "dialog",
 			"aria-modal": "true",
 			"aria-label": "再生中プレーヤー",
@@ -63,9 +57,7 @@ pub fn NowPlaying() -> Element {
 				}
 			}
 			div { class: "np-body",
-				div { class: "np-artwork",
-					Artwork { artwork_id, class: "large" }
-				}
+				Artwork { artwork_id, class: "large" }
 				div { class: "np-meta",
 					if let Some(info) = &info {
 						h2 { class: "np-title", title: "{info.title}", "{info.title}" }

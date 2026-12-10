@@ -2681,25 +2681,11 @@ button.hero-description {
 	padding: 40px 0;
 }
 
-.np-artwork {
-	transform: scale(0.92);
-	transition: transform 700ms var(--spring);
-}
-
-.now-playing.playing .np-artwork {
-	transform: scale(1);
-}
-
 .artwork.large {
 	width: 320px;
 	height: 320px;
 	border-radius: 18px;
 	box-shadow: 0 30px 80px color-mix(in srgb, var(--ambient-color) 45%, transparent), 0 12px 30px rgba(0, 0, 0, 0.25);
-	transition: box-shadow 700ms var(--spring);
-}
-
-.now-playing:not(.playing) .artwork.large {
-	box-shadow: 0 16px 40px color-mix(in srgb, var(--ambient-color) 25%, transparent), 0 8px 20px rgba(0, 0, 0, 0.18);
 }
 
 .np-meta {
