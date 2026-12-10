@@ -1051,9 +1051,11 @@ p {
 }
 
 /* Box the current track's artwork rests in. On a track change the artwork slides out of it by
-   `--slide-distance`, unclipped, and fades away while the next one slides and fades in. */
+   `--slide-distance`, unclipped, fading and blurring by `--slide-blur`, while the next one slides
+   in and comes into focus. */
 .artwork-slider {
 	--slide-distance: 110%;
+	--slide-blur: 16px;
 	position: relative;
 	flex: none;
 }
@@ -2268,8 +2270,9 @@ button.hero-description {
 }
 
 .pb-artwork .artwork-slider.small {
-	/* Short enough for the artwork to stay inside the bar, 16px from its edge, while it slides. */
+	/* Short and soft enough for the artwork to stay inside the bar's padding while it slides. */
 	--slide-distance: 12px;
+	--slide-blur: 4px;
 	width: 52px;
 	height: 52px;
 }
@@ -3385,6 +3388,7 @@ button.hero-description {
 	from {
 		opacity: 0;
 		transform: translateX(var(--slide-distance));
+		filter: blur(var(--slide-blur));
 	}
 }
 
@@ -3392,6 +3396,7 @@ button.hero-description {
 	to {
 		opacity: 0;
 		transform: translateX(calc(-1 * var(--slide-distance)));
+		filter: blur(var(--slide-blur));
 	}
 }
 
@@ -3399,6 +3404,7 @@ button.hero-description {
 	from {
 		opacity: 0;
 		transform: translateX(calc(-1 * var(--slide-distance)));
+		filter: blur(var(--slide-blur));
 	}
 }
 
@@ -3406,6 +3412,7 @@ button.hero-description {
 	to {
 		opacity: 0;
 		transform: translateX(var(--slide-distance));
+		filter: blur(var(--slide-blur));
 	}
 }
 
