@@ -12,6 +12,7 @@ mod now_playing;
 mod player_bar;
 mod queue_drawer;
 mod sidebar;
+mod virtual_rows;
 mod widgets;
 
 pub use app::App;

@@ -7,9 +7,10 @@ use dioxus::prelude::*;
 
 use super::app::{Modal, Route, use_ctx};
 use super::icons;
+use super::virtual_rows::{VirtualRowGroup, use_virtual_rows};
 use super::widgets::{
-	Artwork, ImportButton, ImportKind, PlaylistSlot, RowLead, TrackListHeader, TrackRow, TrackRows, artist_key,
-	summary_line, use_drag_state, use_playback_marker,
+	Artwork, ImportButton, ImportKind, PlaylistSlot, RowLead, TRACK_ROW_HEIGHT, TrackListHeader, TrackRow, TrackRows,
+	artist_key, summary_line, use_drag_state, use_playback_marker,
 };
 use crate::domain::{
 	AlbumSummary, ArtistSummary, ArtworkId, PlaylistId, SortField, SortOrder, Track, TrackId, contains_ignore_case,
@@ -137,8 +138,8 @@ fn BackLink(label: String, to: Route) -> Element {
 
 /// Rows of a plain (non-reorderable) track list that plays `tracks` as its context.
 ///
-/// Re-renders only when the list itself or the current track changes; the rows share the tracks
-/// instead of copying them.
+/// Re-renders only when the list itself, the current track, or the rows near the screen change;
+/// the rows share the tracks instead of copying them, and only those near the screen are rendered.
 #[component]
 fn TrackList(
 	tracks: TrackRows,
@@ -149,18 +150,30 @@ fn TrackList(
 	let marker = use_playback_marker();
 	let (current, playing) = marker();
 	let ids = use_memo(use_reactive!(|tracks| Rc::new(tracks.ids())));
+	let rows = use_virtual_rows(TRACK_ROW_HEIGHT);
+	let len = tracks.len();
+	let range = rows.range(len, None);
 	rsx! {
-		div { class: "track-table", role: "table",
+		div { class: "track-table", role: "table", "aria-rowcount": len + 1,
 			TrackListHeader { show_album }
-			for (index , track) in tracks.iter().enumerate() {
-				TrackRow {
-					key: "{track.id.0}",
-					lead: if numbered { RowLead::Number(track.track_number.map_or(index + 1, |n| n as usize)) } else { RowLead::Artwork },
-					show_album,
-					is_current: current == Some(track.id),
-					is_playing: playing && current == Some(track.id),
-					on_play: move |_| ctx.play_list(&ids.read(), index),
-					track: Rc::clone(track),
+			VirtualRowGroup {
+				rows,
+				len,
+				range: range.clone(),
+				class: "track-rows",
+				role: "rowgroup",
+				for (index , track) in tracks.iter().enumerate().skip(range.start).take(range.len()) {
+					TrackRow {
+						key: "{track.id.0}",
+						lead: if numbered { RowLead::Number(track.track_number.map_or(index + 1, |n| n as usize)) } else { RowLead::Artwork },
+						show_album,
+						is_current: current == Some(track.id),
+						is_playing: playing && current == Some(track.id),
+						stripe: index % 2 == 0,
+						row_index: index + 2,
+						on_play: move |_| ctx.play_list(&ids.read(), index),
+						track: Rc::clone(track),
+					}
 				}
 			}
 		}
@@ -470,6 +483,7 @@ fn ArtistDetail(artist: String) -> Element {
 							show_album: false,
 							is_current: current == Some(track.id),
 							is_playing: playing && current == Some(track.id),
+							stripe: index % 2 == 1,
 							on_play: {
 								let ids = Rc::clone(&ids);
 								let position = group.offset + index;
@@ -509,6 +523,7 @@ fn PlaylistMosaic(artworks: Vec<ArtworkId>) -> Element {
 fn PlaylistDetail(id: PlaylistId) -> Element {
 	let ctx = use_ctx();
 	let drag = use_drag_state();
+	let rows = use_virtual_rows(TRACK_ROW_HEIGHT);
 	let found = {
 		let state = ctx.state.read();
 		state.playlists.get(id).map(|playlist| {
@@ -548,6 +563,8 @@ fn PlaylistDetail(id: PlaylistId) -> Element {
 	let shared_ids = Rc::new(ids.clone());
 	let len = tracks.len();
 	let dnd_active = drag.active();
+	// The dragged row stays rendered while it is scrolled away, or the drag would lose its source.
+	let range = rows.range(len, (drag.from)());
 	let edit_label = format!("プレイリスト「{name}」を編集");
 
 	rsx! {
@@ -621,26 +638,36 @@ fn PlaylistDetail(id: PlaylistId) -> Element {
 				class: if dnd_active { "track-table dnd-active" } else { "track-table" },
 				role: "table",
 				"aria-label": "{name}の曲",
+				"aria-rowcount": len + 1,
 				TrackListHeader { reorderable: true }
-				for (index , track) in tracks.into_iter().enumerate() {
-					TrackRow {
-						key: "{track.id.0}",
-						lead: RowLead::Artwork,
-						is_current: current == Some(track.id),
-						is_playing: playing && current == Some(track.id),
-						slot: PlaylistSlot {
-							playlist_id: id,
-							index,
-							len,
-							drag,
-						},
-						drop_edge: drag.edge(index),
-						dragging: drag.is_dragging(index),
-						on_play: {
-							let ids = Rc::clone(&shared_ids);
-							move |_| ctx.play_list(&ids, index)
-						},
-						track,
+				VirtualRowGroup {
+					rows,
+					len,
+					range: range.clone(),
+					class: "track-rows",
+					role: "rowgroup",
+					for (index , track) in tracks.into_iter().enumerate().skip(range.start).take(range.len()) {
+						TrackRow {
+							key: "{track.id.0}",
+							lead: RowLead::Artwork,
+							is_current: current == Some(track.id),
+							is_playing: playing && current == Some(track.id),
+							stripe: index % 2 == 0,
+							row_index: index + 2,
+							slot: PlaylistSlot {
+								playlist_id: id,
+								index,
+								len,
+								drag,
+							},
+							drop_edge: drag.edge(index),
+							dragging: drag.is_dragging(index),
+							on_play: {
+								let ids = Rc::clone(&shared_ids);
+								move |_| ctx.play_list(&ids, index)
+							},
+							track,
+						}
 					}
 				}
 			}

@@ -1135,12 +1135,23 @@ p {
 	--columns: 16px 44px minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) var(--actions) 60px;
 }
 
-.track-row:not(.header):nth-child(even) {
+.track-row.stripe {
 	background: var(--row-hover);
 }
 
 .track-row:not(.header):hover {
 	background: var(--row-active);
+}
+
+/* Rows of a list that renders only those near the screen: padding stands in for the others, so
+   every row is exactly `TRACK_ROW_HEIGHT` tall. */
+.track-rows {
+	display: flex;
+	flex-direction: column;
+}
+
+.track-rows > .track-row {
+	height: 52px;
 }
 
 .track-row.header {

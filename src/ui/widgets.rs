@@ -375,10 +375,15 @@ pub fn open_menu_at(mut signal: Signal<Option<TrackMenu>>, menu: TrackMenu, anch
 	});
 }
 
+/// Height in pixels of a [`TrackRow`] in a list that renders only its visible rows
+/// (`.track-rows > .track-row` in the stylesheet).
+pub const TRACK_ROW_HEIGHT: f64 = 52.0;
+
 /// One song in a track list.
 ///
 /// The drop indicator and the dragged state come in as props computed by the list, so that only
-/// the affected rows re-render while dragging.
+/// the affected rows re-render while dragging. `stripe` shades every other row, and `row_index`
+/// is the row's position in the whole table, which may render only some of its rows.
 #[component]
 pub fn TrackRow(
 	track: Rc<Track>,
@@ -386,6 +391,8 @@ pub fn TrackRow(
 	#[props(default = true)] show_album: bool,
 	is_current: bool,
 	is_playing: bool,
+	#[props(default)] stripe: bool,
+	row_index: Option<usize>,
 	slot: Option<PlaylistSlot>,
 	#[props(default)] drop_edge: Option<DropEdge>,
 	#[props(default)] dragging: bool,
@@ -399,9 +406,10 @@ pub fn TrackRow(
 	let artist_route = Route::ArtistDetail(artist_key(&track.artist));
 	let playlist = slot.map(|s| s.playlist_id);
 	let class = format!(
-		"track-row{}{}{}{}{}",
+		"track-row{}{}{}{}{}{}",
 		if show_album { " with-album" } else { " no-album" },
 		if is_current { " current" } else { "" },
+		if stripe { " stripe" } else { "" },
 		if slot.is_some() { " reorderable" } else { "" },
 		drop_edge.map_or("", DropEdge::class),
 		if dragging { " dragging" } else { "" },
@@ -423,6 +431,7 @@ pub fn TrackRow(
 		div {
 			class,
 			role: "row",
+			"aria-rowindex": row_index,
 			"aria-current": if is_current { "true" } else { "false" },
 			draggable: if slot.is_some() { "true" } else { "false" },
 			"data-dnd": slot.is_some(),
@@ -575,7 +584,7 @@ pub fn TrackRow(
 	}
 }
 
-/// Header row of a track list.
+/// Header row of a track list, the first row of its table.
 #[component]
 pub fn TrackListHeader(#[props(default = true)] show_album: bool, #[props(default)] reorderable: bool) -> Element {
 	let class = format!(
@@ -584,7 +593,7 @@ pub fn TrackListHeader(#[props(default = true)] show_album: bool, #[props(defaul
 		if reorderable { " reorderable" } else { "" },
 	);
 	rsx! {
-		div { class, role: "row",
+		div { class, role: "row", "aria-rowindex": 1,
 			if reorderable {
 				div { class: "cell grip", role: "columnheader", "aria-label": "並べ替え" }
 			}
