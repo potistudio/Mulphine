@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use dioxus::prelude::*;
 
 use super::app::{Route, TrackMenu, use_ctx};
+use super::artwork_server::artwork_url;
 use super::icons;
 use crate::audio::metadata::SUPPORTED_EXTENSIONS;
 use crate::domain::{ArtworkId, PlaylistId, Track, TrackId, format_duration};
@@ -78,18 +79,20 @@ pub fn summary_line(count: usize, total_secs: f64) -> String {
 
 /// Album artwork, or a placeholder when there is none.
 ///
-/// Artwork ids are content hashes, so the image for an id never changes and is read without
-/// subscribing to the state.
+/// The image is loaded from its [`artwork_url`], so it does not travel with the page. Artwork ids
+/// are content hashes, so the image for an id never changes and is looked up without subscribing
+/// to the state.
 #[component]
 pub fn Artwork(artwork_id: Option<ArtworkId>, #[props(default, into)] class: String) -> Element {
 	let ctx = use_ctx();
-	let uri = artwork_id
+	let url = artwork_id
 		.as_ref()
-		.and_then(|id| ctx.state.peek().artworks.get(id).map(|asset| asset.data_uri.clone()));
+		.filter(|id| ctx.state.peek().artworks.contains_key(*id))
+		.map(artwork_url);
 	rsx! {
 		div { class: "artwork {class}",
-			if let Some(uri) = uri {
-				img { src: "{uri}", alt: "", draggable: "false" }
+			if let Some(url) = url {
+				img { src: "{url}", alt: "", draggable: "false" }
 			} else {
 				div { class: "artwork-placeholder", {icons::music_note()} }
 			}
