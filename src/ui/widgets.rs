@@ -9,7 +9,7 @@ use super::app::{Ctx, Route, TrackMenu, use_ctx};
 use super::artwork_server::{artist_image_url, artwork_url};
 use super::icons;
 use crate::audio::metadata::SUPPORTED_EXTENSIONS;
-use crate::domain::{ArtworkId, PlaylistId, Track, TrackId, artist_key, format_duration};
+use crate::domain::{ArtworkId, PlaybackQueue, PlaylistId, Track, TrackId, artist_key, format_duration};
 
 /// An immutable list of tracks shared between renders without copying the tracks.
 ///
@@ -94,6 +94,97 @@ pub fn Artwork(artwork_id: Option<ArtworkId>, #[props(default, into)] class: Str
 				img { src: "{url}", alt: "", draggable: "false" }
 			} else {
 				div { class: "artwork-placeholder", {icons::music_note()} }
+			}
+		}
+	}
+}
+
+/// One artwork layer of a [`CurrentArtwork`].
+#[derive(Clone, Debug, PartialEq)]
+struct ArtworkSlide {
+	/// Number of the track change that brought the artwork in. Keys its element, so the artwork on
+	/// show keeps its element when it starts sliding out.
+	serial: u64,
+	artwork_id: Option<ArtworkId>,
+	/// Animation class: empty at rest, otherwise which way the artwork slides in or out.
+	class: &'static str,
+}
+
+/// Turns changes of the current track into the artwork layers of a [`CurrentArtwork`].
+#[derive(Default)]
+struct ArtworkSlides {
+	/// The track whose artwork is on show, or `None` before the first update.
+	shown: Option<Option<TrackId>>,
+	slides: Vec<ArtworkSlide>,
+}
+
+impl ArtworkSlides {
+	/// Follows the current track of `queue`, whose artwork is `artwork_id`, and returns the layers.
+	///
+	/// The first artwork shows at rest. When the track changes, the artwork on show slides out and
+	/// the new one follows it in: to the left when the old track went into the history, to the
+	/// right when it went back among the upcoming tracks ("previous"). An artwork still sliding out
+	/// from an earlier change is dropped.
+	fn update(&mut self, queue: &PlaybackQueue, artwork_id: Option<ArtworkId>) -> Vec<ArtworkSlide> {
+		let track = queue.current;
+		match self.shown.replace(track) {
+			None => {
+				self.slides = vec![ArtworkSlide {
+					serial: 0,
+					artwork_id,
+					class: "",
+				}]
+			}
+			Some(old) if old == track => {
+				// The same track: only its artwork may change, which needs no movement.
+				if let Some(on_show) = self.slides.last_mut() {
+					on_show.artwork_id = artwork_id;
+				}
+			}
+			Some(old) => {
+				let back = old.is_some_and(|old| queue.history.last() != Some(&old) && queue.upcoming.contains(&old));
+				let (out, into) = if back {
+					("slide-out-back", "slide-in-back")
+				} else {
+					("slide-out", "slide-in")
+				};
+				let leaving = self.slides.pop().map(|slide| ArtworkSlide { class: out, ..slide });
+				let serial = leaving.as_ref().map_or(0, |slide| slide.serial + 1);
+				let entering = ArtworkSlide {
+					serial,
+					artwork_id,
+					class: into,
+				};
+				self.slides = leaving.into_iter().chain([entering]).collect();
+			}
+		}
+		self.slides.clone()
+	}
+}
+
+/// Artwork layers of the current track, re-rendering only when they change.
+fn use_artwork_slides() -> Memo<Vec<ArtworkSlide>> {
+	let ctx = use_ctx();
+	// Kept outside the memo, whose closure is replaced on every render.
+	let mut slides = use_hook(|| CopyValue::new(ArtworkSlides::default()));
+	use_memo(move || {
+		let state = ctx.state.read();
+		let artwork_id = state.current_track().and_then(|track| track.artwork_id.clone());
+		slides.write().update(&state.queue, artwork_id)
+	})
+}
+
+/// Artwork of the current track that slides sideways when the track changes: to the left when
+/// playback moves on and to the right when it goes back.
+///
+/// `class` sizes the frame, which clips the sliding artwork.
+#[component]
+pub fn CurrentArtwork(#[props(into)] class: String) -> Element {
+	let slides = use_artwork_slides();
+	rsx! {
+		div { class: "artwork-slider {class}",
+			for slide in slides() {
+				Artwork { key: "{slide.serial}", artwork_id: slide.artwork_id, class: slide.class }
 			}
 		}
 	}
@@ -702,6 +793,88 @@ pub fn ImportButton(kind: ImportKind, class: &'static str, disabled: bool, child
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn art(name: &str) -> Option<ArtworkId> {
+		Some(ArtworkId(name.to_owned()))
+	}
+
+	fn slide(serial: u64, artwork: &str, class: &'static str) -> ArtworkSlide {
+		ArtworkSlide {
+			serial,
+			artwork_id: art(artwork),
+			class,
+		}
+	}
+
+	#[test]
+	fn artwork_slides_left_when_moving_on_and_right_when_going_back() {
+		let [a, b, c] = std::array::from_fn(|_| TrackId::random());
+		let mut queue = PlaybackQueue::default();
+		let mut slides = ArtworkSlides::default();
+		queue.play_from_list(&[a, b, c], 0);
+		assert_eq!(
+			slides.update(&queue, art("a")),
+			[slide(0, "a", "")],
+			"the first artwork rests"
+		);
+
+		queue.next(false);
+		assert_eq!(
+			slides.update(&queue, art("b")),
+			[slide(0, "a", "slide-out"), slide(1, "b", "slide-in")]
+		);
+
+		queue.previous_or_restart(0.0);
+		assert_eq!(
+			slides.update(&queue, art("a")),
+			[slide(1, "b", "slide-out-back"), slide(2, "a", "slide-in-back")]
+		);
+	}
+
+	#[test]
+	fn jumping_back_in_the_history_slides_right() {
+		let [a, b, c] = std::array::from_fn(|_| TrackId::random());
+		let mut queue = PlaybackQueue::default();
+		queue.play_from_list(&[a, b, c], 0);
+		queue.next(false);
+		queue.next(false);
+		let mut slides = ArtworkSlides::default();
+		slides.update(&queue, art("c"));
+
+		queue.jump_to_history(0);
+		assert_eq!(
+			slides.update(&queue, art("a")),
+			[slide(0, "c", "slide-out-back"), slide(1, "a", "slide-in-back")]
+		);
+	}
+
+	#[test]
+	fn artwork_rests_while_the_track_stays() {
+		let a = TrackId::random();
+		let mut queue = PlaybackQueue::default();
+		queue.play_from_list(&[a], 0);
+		let mut slides = ArtworkSlides::default();
+		slides.update(&queue, None);
+		// The same track's artwork arriving later replaces the placeholder in place.
+		assert_eq!(slides.update(&queue, art("a")), [slide(0, "a", "")]);
+	}
+
+	#[test]
+	fn a_new_change_drops_the_artwork_still_sliding_out() {
+		let [a, b, c] = std::array::from_fn(|_| TrackId::random());
+		let mut queue = PlaybackQueue::default();
+		queue.play_from_list(&[a, b, c], 0);
+		let mut slides = ArtworkSlides::default();
+		slides.update(&queue, art("a"));
+		queue.next(false);
+		slides.update(&queue, art("b"));
+
+		queue.next(false);
+		assert_eq!(
+			slides.update(&queue, art("c")),
+			[slide(1, "b", "slide-out"), slide(2, "c", "slide-in")]
+		);
+	}
 
 	#[test]
 	fn formats_totals_like_apple_music() {

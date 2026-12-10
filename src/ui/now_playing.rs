@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 use super::app::{Route, use_ctx};
 use super::icons;
 use super::player_bar::{TransportControls, badge_text, queue_button_label, use_now_playing, use_queue_count};
-use super::widgets::{Artwork, Scrubber, VolumeControl};
+use super::widgets::{CurrentArtwork, Scrubber, VolumeControl};
 
 /// The overlay stays mounted so that both opening and closing are animated by CSS.
 #[component]
@@ -24,7 +24,6 @@ pub fn NowPlaying() -> Element {
 		ctx.navigate(route);
 	};
 	let duration = info.as_ref().map_or(0.0, |i| i.duration_secs);
-	let artwork_id = info.as_ref().and_then(|i| i.artwork_id.clone());
 
 	rsx! {
 		section {
@@ -57,7 +56,7 @@ pub fn NowPlaying() -> Element {
 				}
 			}
 			div { class: "np-body",
-				Artwork { artwork_id, class: "large" }
+				CurrentArtwork { class: "large" }
 				div { class: "np-meta",
 					if let Some(info) = &info {
 						h2 { class: "np-title", title: "{info.title}", "{info.title}" }

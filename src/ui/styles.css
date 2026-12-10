@@ -1050,6 +1050,42 @@ p {
 	border-radius: 50%;
 }
 
+/* Frame of the current track's artwork. It clips the artwork sliding in and out on track
+   changes; isolation keeps the rounded corners clipping the moving layers in WebKit. */
+.artwork-slider {
+	position: relative;
+	flex: none;
+	overflow: hidden;
+	isolation: isolate;
+}
+
+.artwork-slider > .artwork {
+	position: absolute;
+	inset: 0;
+	border-radius: 0;
+}
+
+/* The artwork moves in whole; fading in on top would show the placeholder behind it. */
+.artwork-slider img {
+	animation: none;
+}
+
+.artwork.slide-in {
+	animation: slide-from-right 500ms var(--spring) both;
+}
+
+.artwork.slide-out {
+	animation: slide-to-left 500ms var(--spring) both;
+}
+
+.artwork.slide-in-back {
+	animation: slide-from-left 500ms var(--spring) both;
+}
+
+.artwork.slide-out-back {
+	animation: slide-to-right 500ms var(--spring) both;
+}
+
 /* ----- Equalizer ----- */
 
 .eq {
@@ -2231,7 +2267,7 @@ button.hero-description {
 	transition: transform 260ms var(--spring), box-shadow 260ms var(--spring);
 }
 
-.pb-artwork .artwork.small {
+.pb-artwork .artwork-slider.small {
 	width: 52px;
 	height: 52px;
 	border-radius: 8px;
@@ -2708,7 +2744,7 @@ button.hero-description {
 	padding: 40px 0;
 }
 
-.artwork.large {
+.artwork-slider.large {
 	width: 320px;
 	height: 320px;
 	border-radius: 18px;
@@ -3337,6 +3373,30 @@ button.hero-description {
 	}
 }
 
+@keyframes slide-from-right {
+	from {
+		transform: translateX(100%);
+	}
+}
+
+@keyframes slide-to-left {
+	to {
+		transform: translateX(-100%);
+	}
+}
+
+@keyframes slide-from-left {
+	from {
+		transform: translateX(-100%);
+	}
+}
+
+@keyframes slide-to-right {
+	to {
+		transform: translateX(100%);
+	}
+}
+
 @keyframes modal-out {
 	from {
 		opacity: 1;
@@ -3492,7 +3552,7 @@ button.hero-description {
 }
 
 @media (max-height: 720px) {
-	.artwork.large {
+	.artwork-slider.large {
 		width: 240px;
 		height: 240px;
 	}

@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 use super::app::{Route, use_ctx};
 use super::artwork_server::decode_data_uri;
 use super::icons;
-use super::widgets::{Artwork, Scrubber, VolumeControl};
+use super::widgets::{CurrentArtwork, Scrubber, VolumeControl};
 use crate::audio::metadata::{ARTWORK_GRADIENT_STOPS, artwork_gradient_rgb, decode_artwork};
 use crate::domain::{ArtworkId, RepeatMode, artist_key};
 
@@ -191,7 +191,6 @@ pub fn PlayerBar() -> Element {
 	let queue_label = queue_button_label(queued());
 	let info = info();
 	let duration = info.as_ref().map_or(0.0, |i| i.duration_secs);
-	let artwork_id = info.as_ref().and_then(|i| i.artwork_id.clone());
 	let tint = gradient().as_ref().map(gradient_style).unwrap_or_default();
 	let has_track = info.is_some();
 	let open_now_playing = move |_| {
@@ -210,7 +209,7 @@ pub fn PlayerBar() -> Element {
 					"aria-label": "再生中プレーヤーを開く",
 					disabled: !has_track,
 					onclick: open_now_playing,
-					Artwork { artwork_id, class: "small" }
+					CurrentArtwork { class: "small" }
 				}
 				div { class: "pb-meta",
 					if let Some(info) = &info {
