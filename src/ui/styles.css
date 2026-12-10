@@ -610,35 +610,6 @@ p {
 	padding: 20px 16px 10px;
 }
 
-.brand {
-	display: flex;
-	align-items: center;
-	gap: 10px;
-	padding: 0 4px;
-}
-
-.brand-mark {
-	display: grid;
-	place-items: center;
-	width: 30px;
-	height: 30px;
-	border-radius: 8px;
-	background: linear-gradient(145deg, #ff5e73, var(--accent-fill) 55%, #d41b3c);
-	color: #ffffff;
-	box-shadow: 0 4px 12px rgba(250, 45, 72, 0.32);
-}
-
-.brand-mark .icon {
-	width: 18px;
-	height: 18px;
-}
-
-.brand-name {
-	font-size: 18px;
-	font-weight: 700;
-	letter-spacing: -0.01em;
-}
-
 .sidebar-scroll {
 	flex: 1;
 	min-height: 0;

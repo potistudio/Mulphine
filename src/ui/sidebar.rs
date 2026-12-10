@@ -1,4 +1,4 @@
-//! Left sidebar: brand, appearance toggle, search, library navigation, playlists, and import.
+//! Left sidebar: appearance toggle, search, library navigation, playlists, and import.
 
 use dioxus::prelude::*;
 
@@ -42,10 +42,6 @@ pub fn Sidebar() -> Element {
 	rsx! {
 		aside { class: "sidebar",
 			div { class: "sidebar-top",
-				div { class: "brand",
-					div { class: "brand-mark", {icons::music_note()} }
-					span { class: "brand-name", "Mulphine" }
-				}
 				ThemeToggle {}
 				SearchField {}
 			}
