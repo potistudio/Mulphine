@@ -4,6 +4,7 @@
 //! obtains through [`app::use_ctx`].
 
 mod app;
+mod artwork_server;
 mod content;
 mod icons;
 mod modals;
@@ -11,6 +12,7 @@ mod now_playing;
 mod player_bar;
 mod queue_drawer;
 mod sidebar;
+mod virtual_rows;
 mod widgets;
 
 pub use app::App;

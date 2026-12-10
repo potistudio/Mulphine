@@ -7,11 +7,16 @@ use dioxus::prelude::*;
 
 use super::app::{MENU_EXIT, MODAL_EXIT, Modal, Route, ToastKind, use_ctx, use_presence};
 use super::icons;
+use super::virtual_rows::{VirtualRowGroup, use_virtual_rows};
 use super::widgets::Artwork;
 use crate::domain::{ArtworkId, PlaylistId, TrackId, format_duration, normalize_query};
 
 /// Id of the title element of the open dialog, referenced by `aria-labelledby`.
 const MODAL_TITLE_ID: &str = "mulphine-modal-title";
+
+/// Distance in pixels between the tops of two songs in [`AddSongs`]: 44px rows and 2px gaps
+/// (`.pick-rows` in the stylesheet).
+const SONG_CHOICE_PITCH: f64 = 46.0;
 
 /// Renders the active dialog, if any, and keeps it on screen while its exit animation plays.
 #[component]
@@ -401,11 +406,15 @@ struct SongChoice {
 }
 
 /// Picks library tracks to append to a playlist.
+///
+/// Only the songs near the visible part of the list are rendered, so the dialog opens at once even
+/// with a large library.
 #[component]
 fn AddSongs(id: PlaylistId) -> Element {
 	let ctx = use_ctx();
 	let mut query = use_signal(String::new);
 	let selected = use_signal(HashSet::<TrackId>::new);
+	let choices = use_virtual_rows(SONG_CHOICE_PITCH);
 	// Name and members of the playlist; changes only when the playlist itself changes.
 	let playlist = use_memo(move || {
 		let state = ctx.state.read();
@@ -446,11 +455,17 @@ fn AddSongs(id: PlaylistId) -> Element {
 	};
 	let search_empty = normalize_query(&query.read()).is_empty();
 
+	let len = rows.len();
+	let range = choices.range(len, None);
 	let chosen = selected.read();
 	let count = chosen.len();
 	let selectable: Vec<TrackId> = rows.iter().filter(|r| !r.member).map(|r| r.id).collect();
 	let all_selected = !selectable.is_empty() && selectable.iter().all(|t| chosen.contains(t));
-	let row_states: Vec<(Rc<SongChoice>, bool)> = rows.iter().map(|r| (Rc::clone(r), chosen.contains(&r.id))).collect();
+	let row_states: Vec<(usize, Rc<SongChoice>, bool)> = range
+		.clone()
+		.zip(&rows[range.clone()])
+		.map(|(index, r)| (index, Rc::clone(r), chosen.contains(&r.id)))
+		.collect();
 	drop(chosen);
 
 	rsx! {
@@ -507,15 +522,30 @@ fn AddSongs(id: PlaylistId) -> Element {
 			role: "listbox",
 			"aria-multiselectable": "true",
 			"aria-label": "ライブラリの曲",
-			if row_states.is_empty() {
+			if len == 0 {
 				if library_empty && search_empty {
 					p { class: "modal-hint", "ライブラリに曲がありません" }
 				} else {
 					p { class: "modal-hint", "一致する曲はありません" }
 				}
-			}
-			for (song , is_selected) in row_states {
-				SongChoiceRow { key: "{song.id.0}", song, is_selected, selected }
+			} else {
+				VirtualRowGroup {
+					rows: choices,
+					len,
+					range,
+					class: "pick-rows",
+					role: "presentation",
+					for (index , song , is_selected) in row_states {
+						SongChoiceRow {
+							key: "{song.id.0}",
+							song,
+							is_selected,
+							position: index + 1,
+							set_size: len,
+							selected,
+						}
+					}
+				}
 			}
 		}
 		div { class: "modal-footer",
@@ -546,7 +576,14 @@ fn AddSongs(id: PlaylistId) -> Element {
 
 /// One selectable row of [`AddSongs`]. Re-renders only when its own selection changes.
 #[component]
-fn SongChoiceRow(song: Rc<SongChoice>, is_selected: bool, selected: Signal<HashSet<TrackId>>) -> Element {
+fn SongChoiceRow(
+	song: Rc<SongChoice>,
+	is_selected: bool,
+	/// Position in the whole list, from 1, which may render only some of its songs.
+	position: usize,
+	set_size: usize,
+	selected: Signal<HashSet<TrackId>>,
+) -> Element {
 	let track_id = song.id;
 	let member = song.member;
 	let class = if member {
@@ -562,6 +599,8 @@ fn SongChoiceRow(song: Rc<SongChoice>, is_selected: bool, selected: Signal<HashS
 			role: "option",
 			disabled: member,
 			"aria-selected": member || is_selected,
+			"aria-posinset": position,
+			"aria-setsize": set_size,
 			onclick: move |_| {
 				let mut set = selected.write();
 				if !set.remove(&track_id) {

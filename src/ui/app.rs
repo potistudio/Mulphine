@@ -12,6 +12,7 @@ use dioxus::desktop::use_wry_event_handler;
 use dioxus::prelude::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use super::artwork_server::use_artwork_server;
 use super::content::Content;
 use super::modals::{ModalHost, ToastStack, TrackMenuHost};
 use super::now_playing::NowPlaying;
@@ -1092,6 +1093,7 @@ pub fn App() -> Element {
 		ctx
 	});
 	use_context_provider(|| ctx);
+	use_artwork_server(ctx);
 	use_hook(|| {
 		spawn(run_playback_poller(ctx, engine.clone()));
 		spawn(run_keyboard(ctx));
