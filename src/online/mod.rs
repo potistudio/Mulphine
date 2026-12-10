@@ -1,13 +1,17 @@
-//! Information looked up on the internet: artist images from the Deezer catalog.
+//! Information looked up on the internet: artist images from Deezer, and from SoundCloud for
+//! artists that Deezer has none of.
 //!
-//! Only artist names and album titles are sent. Lookups block, so callers run them on a blocking
-//! thread; [`pending_lookups`] tells which artists need one, and callers store the results.
+//! Only artist names and album titles are sent; track titles are compared on this computer.
+//! Lookups block, so callers run them on a blocking thread; [`pending_lookups`] tells which
+//! artists need one, and callers store the results.
 
+mod client;
 mod deezer;
+mod soundcloud;
 
 use std::collections::{HashMap, HashSet};
 
-pub use deezer::{ArtistImageClient, LookupError};
+pub use client::{ArtistImageClient, Lookup, LookupError};
 
 use crate::audio::metadata::{UNKNOWN_ALBUM, UNKNOWN_ARTIST};
 use crate::domain::{ArtistImage, ArtistSummary, Track, TrackId, VARIOUS_ARTISTS, artist_key};
@@ -37,6 +41,8 @@ pub struct ArtistQuery {
 	pub name: String,
 	/// Titles of the artist's albums in the library, the albums with the most tracks first.
 	pub albums: Vec<String>,
+	/// Titles of the artist's tracks in the library, each once ([`match_key`]). Never sent.
+	pub titles: Vec<String>,
 }
 
 /// Returns `true` for names that stand for no particular artist, such as "Unknown Artist" or
@@ -69,6 +75,7 @@ pub fn pending_lookups(
 			let needed = images.get(&key).is_none_or(|image| image.is_stale(now));
 			(needed && !skip.contains(&key) && !is_placeholder_artist(&artist.name)).then(|| ArtistQuery {
 				albums: album_titles(artist, tracks),
+				titles: track_titles(artist, tracks),
 				name: artist.name.clone(),
 				key,
 			})
@@ -93,6 +100,20 @@ fn album_titles(artist: &ArtistSummary, tracks: &HashMap<TrackId, Track>) -> Vec
 		.into_iter()
 		.take(MAX_ALBUMS_PER_LOOKUP)
 		.map(|(_, title)| title.to_owned())
+		.collect()
+}
+
+/// Titles of the tracks of `artist`, in library order, each once ([`match_key`]). Blank titles
+/// are left out.
+fn track_titles(artist: &ArtistSummary, tracks: &HashMap<TrackId, Track>) -> Vec<String> {
+	let mut seen = HashSet::new();
+	artist
+		.track_ids
+		.iter()
+		.filter_map(|id| tracks.get(id))
+		.map(|track| track.title.trim())
+		.filter(|title| !title.is_empty() && seen.insert(match_key(title)))
+		.map(str::to_owned)
 		.collect()
 }
 
@@ -169,12 +190,12 @@ mod tests {
 		let by_id: HashMap<TrackId, Track> = tracks.iter().map(|t| (t.id, t.clone())).collect();
 		let artists = artist_summaries(&tracks);
 		let now = 100 * crate::domain::ARTIST_IMAGE_RETRY_SECS;
-		let image = |asset: bool, checked_at: u64| ArtistImage {
-			asset: asset.then(|| crate::domain::ArtworkAsset {
+		let image = |asset: bool, checked_at: u64| {
+			let asset = asset.then(|| crate::domain::ArtworkAsset {
 				data_uri: "data:".into(),
 				accent_rgb: [0; 3],
-			}),
-			checked_at,
+			});
+			ArtistImage::new(asset, checked_at)
 		};
 		let images = HashMap::from([
 			("found".to_owned(), image(true, 0)),
@@ -188,6 +209,24 @@ mod tests {
 		assert_eq!(names, ["New", "Stale Miss"]);
 		assert_eq!(pending[0].key, "new");
 		assert_eq!(pending[0].albums, ["A"]);
+		assert_eq!(pending[0].titles, ["Four"]);
+	}
+
+	#[test]
+	fn track_titles_are_listed_once() {
+		let tracks = [
+			track("夜に駆ける", "Artist", "A"),
+			track("Ｉｄｏｌ", "Artist", "A"),
+			track("idol", "Artist", "B"),
+			track("  ", "Artist", "B"),
+		];
+		let by_id: HashMap<TrackId, Track> = tracks.iter().map(|t| (t.id, t.clone())).collect();
+		let artists = artist_summaries(&tracks);
+
+		let mut titles = track_titles(&artists[0], &by_id);
+		titles.sort();
+		assert_eq!(titles.len(), 2, "{titles:?}");
+		assert!(titles.contains(&"夜に駆ける".to_owned()));
 	}
 
 	#[test]

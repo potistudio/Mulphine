@@ -470,21 +470,15 @@ mod tests {
 		let images = HashMap::from([
 			(
 				"yoasobi".to_owned(),
-				ArtistImage {
-					asset: Some(ArtworkAsset {
+				ArtistImage::new(
+					Some(ArtworkAsset {
 						data_uri: "data:image/jpeg;base64,AAAA".into(),
 						accent_rgb: [4, 5, 6],
 					}),
-					checked_at: 10,
-				},
+					10,
+				),
 			),
-			(
-				"米津玄師".to_owned(),
-				ArtistImage {
-					asset: None,
-					checked_at: 20,
-				},
-			),
+			("米津玄師".to_owned(), ArtistImage::new(None, 20)),
 		]);
 		save_artist_images_to(&path, &images).unwrap();
 		let loaded = load_artist_images_from(&path);
@@ -503,10 +497,7 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		// Both sample tracks credit "Artist"; the key ignores case.
 		let state = sample_state(dir.path());
-		let image = ArtistImage {
-			asset: None,
-			checked_at: 0,
-		};
+		let image = ArtistImage::new(None, 0);
 		let mut images = HashMap::from([("artist".to_owned(), image.clone()), ("gone".to_owned(), image)]);
 		assert_eq!(prune_unused_artist_images(&mut images, &state.tracks), 1);
 		assert!(images.contains_key("artist"));

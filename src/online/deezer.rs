@@ -10,25 +10,17 @@
 //!    was found by the name search. This finds artists the catalog lists under another name, such
 //!    as `米津玄師` under "Kenshi Yonezu", whose own albums keep the original spelling.
 
-use std::fmt;
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use ureq::Agent;
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
+use super::client::{Http, LookupError};
 use super::{ArtistQuery, MAX_ALBUMS_PER_LOOKUP, match_key};
-use crate::audio::metadata::process_artwork;
-use crate::domain::ArtworkAsset;
 
 const API_BASE: &str = "https://api.deezer.com";
 /// Results requested per search.
 const SEARCH_LIMIT: &str = "10";
-/// Minimum pause between two API requests. Keeps the lookup of a whole library far below the
-/// quota of 50 requests per 5 seconds.
-const REQUEST_INTERVAL: Duration = Duration::from_millis(200);
 /// How often a search is sent while the service reports an exceeded quota or is busy.
 const BUSY_ATTEMPTS: u32 = 3;
 /// Pause before such a search is sent again.
@@ -37,47 +29,50 @@ const BUSY_RETRY_DELAY: Duration = Duration::from_secs(5);
 const ERROR_QUOTA: i64 = 4;
 /// Error code of a busy service.
 const ERROR_BUSY: i64 = 700;
-/// Time limit of one request, including the download of its body.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Largest search response accepted, in bytes.
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
-/// Largest picture accepted, in bytes.
-const MAX_PICTURE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Why a lookup could not be completed. Trying again later may succeed.
-#[derive(Debug)]
-pub enum LookupError {
-	/// The request failed: no connection, a timeout, or an HTTP error status.
-	Http(ureq::Error),
-	/// The service answered with something other than the expected JSON.
-	InvalidResponse(serde_json::Error),
-	/// The service reported an error, such as an exceeded quota.
-	Service { code: i64, message: String },
-}
-
-impl fmt::Display for LookupError {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			Self::Http(err) => write!(f, "request failed: {err}"),
-			Self::InvalidResponse(err) => write!(f, "unexpected response: {err}"),
-			Self::Service { code, message } => write!(f, "service error {code}: {message}"),
+/// Address of a picture that certainly shows `artist` (see the module documentation).
+///
+/// Sends up to [`MAX_ALBUMS_PER_LOOKUP`] + 1 searches.
+pub(super) fn find_picture(http: &Http, artist: &ArtistQuery) -> Result<Option<String>, LookupError> {
+	let artists: Vec<CatalogArtist> = search(http, "artist", &artist.name)?;
+	if let Some(url) = pick_by_name(&artists, &artist.name) {
+		return Ok(Some(url.to_owned()));
+	}
+	// Without candidates an album could only confirm an artist of the same name, which the name
+	// search would have returned.
+	if artists.is_empty() {
+		return Ok(None);
+	}
+	for title in artist.albums.iter().take(MAX_ALBUMS_PER_LOOKUP) {
+		let albums: Vec<CatalogAlbum> = search(http, "album", &format!("{} {title}", artist.name))?;
+		if let Some(url) = pick_by_album(&albums, &artists, &artist.name, title) {
+			return Ok(Some(url.to_owned()));
 		}
 	}
+	Ok(None)
 }
 
-impl std::error::Error for LookupError {
-	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-		match self {
-			Self::Http(err) => Some(err),
-			Self::InvalidResponse(err) => Some(err),
-			Self::Service { .. } => None,
+/// Searches the catalog for `kind` (`artist` or `album`), sending the search again while the
+/// service reports an exceeded quota or is busy.
+fn search<T: DeserializeOwned>(http: &Http, kind: &str, query: &str) -> Result<Vec<T>, LookupError> {
+	let url = format!("{API_BASE}/search/{kind}");
+	let mut attempt = 1;
+	loop {
+		let body = http.get(&url, &[("q", query), ("limit", SEARCH_LIMIT)], MAX_RESPONSE_BYTES)?;
+		let page: SearchPage<T> = serde_json::from_slice(&body).map_err(LookupError::InvalidResponse)?;
+		let Some(error) = page.error else {
+			return Ok(page.data);
+		};
+		if attempt >= BUSY_ATTEMPTS || !matches!(error.code, ERROR_QUOTA | ERROR_BUSY) {
+			return Err(LookupError::Service {
+				code: error.code,
+				message: error.message,
+			});
 		}
-	}
-}
-
-impl From<ureq::Error> for LookupError {
-	fn from(err: ureq::Error) -> Self {
-		Self::Http(err)
+		attempt += 1;
+		std::thread::sleep(BUSY_RETRY_DELAY);
 	}
 }
 
@@ -151,123 +146,6 @@ fn pick_by_album<'a>(albums: &'a [CatalogAlbum], known: &[CatalogArtist], name: 
 			match_key(&artist.name) == name || (artist.id != 0 && known.iter().any(|other| other.id == artist.id))
 		})
 		.find_map(CatalogArtist::picture_url)
-}
-
-/// Looks up artist pictures. One client serves every lookup, so that it can space the requests.
-pub struct ArtistImageClient {
-	agent: Agent,
-	/// When the last API request was sent.
-	last_request: Mutex<Option<Instant>>,
-}
-
-impl Default for ArtistImageClient {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
-impl ArtistImageClient {
-	/// Creates a client that trusts the root certificates of the operating system.
-	pub fn new() -> Self {
-		let tls = TlsConfig::builder()
-			.provider(TlsProvider::NativeTls)
-			.root_certs(RootCerts::PlatformVerifier)
-			.build();
-		let agent = Agent::config_builder()
-			.tls_config(tls)
-			.https_only(true)
-			.timeout_global(Some(REQUEST_TIMEOUT))
-			.build()
-			.new_agent();
-		Self {
-			agent,
-			last_request: Mutex::new(None),
-		}
-	}
-
-	/// Looks up a picture of `artist`, ready to be shown.
-	///
-	/// Returns `Ok(None)` when the catalog has no picture that certainly shows this artist. Blocks
-	/// for up to [`MAX_ALBUMS_PER_LOOKUP`] + 2 requests.
-	pub fn look_up(&self, artist: &ArtistQuery) -> Result<Option<ArtworkAsset>, LookupError> {
-		let Some(url) = self.find_picture(artist)? else {
-			return Ok(None);
-		};
-		let mut response = self.agent.get(&url).call()?;
-		let bytes = response
-			.body_mut()
-			.with_config()
-			.limit(MAX_PICTURE_BYTES)
-			.read_to_vec()?;
-		// A picture that cannot be decoded does not get better by asking again.
-		Ok(process_artwork(&bytes).ok().map(|(_, asset)| asset))
-	}
-
-	/// Address of a picture that certainly shows `artist` (see the module documentation).
-	fn find_picture(&self, artist: &ArtistQuery) -> Result<Option<String>, LookupError> {
-		let artists: Vec<CatalogArtist> = self.search("artist", &artist.name)?;
-		if let Some(url) = pick_by_name(&artists, &artist.name) {
-			return Ok(Some(url.to_owned()));
-		}
-		// Without candidates an album could only confirm an artist of the same name, which the
-		// name search would have returned.
-		if artists.is_empty() {
-			return Ok(None);
-		}
-		for title in artist.albums.iter().take(MAX_ALBUMS_PER_LOOKUP) {
-			let albums: Vec<CatalogAlbum> = self.search("album", &format!("{} {title}", artist.name))?;
-			if let Some(url) = pick_by_album(&albums, &artists, &artist.name, title) {
-				return Ok(Some(url.to_owned()));
-			}
-		}
-		Ok(None)
-	}
-
-	/// Searches the catalog for `kind` (`artist` or `album`), sending the search again while the
-	/// service reports an exceeded quota or is busy.
-	fn search<T: DeserializeOwned>(&self, kind: &str, query: &str) -> Result<Vec<T>, LookupError> {
-		let url = format!("{API_BASE}/search/{kind}");
-		let mut attempt = 1;
-		loop {
-			self.wait_for_turn();
-			let mut response = self
-				.agent
-				.get(&url)
-				.query("q", query)
-				.query("limit", SEARCH_LIMIT)
-				.call()?;
-			let body = response
-				.body_mut()
-				.with_config()
-				.limit(MAX_RESPONSE_BYTES)
-				.read_to_vec()?;
-			let page: SearchPage<T> = serde_json::from_slice(&body).map_err(LookupError::InvalidResponse)?;
-			let Some(error) = page.error else {
-				return Ok(page.data);
-			};
-			if attempt >= BUSY_ATTEMPTS || !matches!(error.code, ERROR_QUOTA | ERROR_BUSY) {
-				return Err(LookupError::Service {
-					code: error.code,
-					message: error.message,
-				});
-			}
-			attempt += 1;
-			std::thread::sleep(BUSY_RETRY_DELAY);
-		}
-	}
-
-	/// Waits until [`REQUEST_INTERVAL`] has passed since the previous API request.
-	fn wait_for_turn(&self) {
-		let mut last = self.last_request.lock().unwrap_or_else(PoisonError::into_inner);
-		if let Some(previous) = *last {
-			let ready = previous + REQUEST_INTERVAL;
-			let now = Instant::now();
-			if ready > now {
-				std::thread::sleep(ready - now);
-			}
-		}
-		*last = Some(Instant::now());
-	}
 }
 
 #[cfg(test)]
@@ -386,25 +264,27 @@ mod tests {
 		assert_eq!(pick_by_album(&no_picture, &known, "宇多田ヒカル", "Record"), None);
 	}
 
-	/// Run with `cargo test -- --ignored` to check the lookup against the live service.
+	/// Run with `cargo test -- --ignored deezer` to check the lookup against the live service.
 	#[test]
 	#[ignore = "sends requests to api.deezer.com"]
-	fn looks_up_artists_in_the_live_catalog() {
-		let client = ArtistImageClient::new();
+	fn deezer_finds_artists_in_the_live_catalog() {
+		let http = Http::default();
 		let query = |name: &str, albums: &[&str]| ArtistQuery {
 			key: name.to_lowercase(),
 			name: name.to_owned(),
 			albums: albums.iter().map(|&title| title.to_owned()).collect(),
+			titles: Vec::new(),
 		};
-		let found = client.look_up(&query("YOASOBI", &[])).unwrap().expect("found by name");
-		assert!(found.data_uri.starts_with("data:image/jpeg;base64,"));
+		let found = find_picture(&http, &query("YOASOBI", &[])).unwrap();
+		assert!(found.is_some_and(|url| url.starts_with("https://")), "found by name");
 		assert!(
-			client.look_up(&query("米津玄師", &["STRAY SHEEP"])).unwrap().is_some(),
+			find_picture(&http, &query("米津玄師", &["STRAY SHEEP"]))
+				.unwrap()
+				.is_some(),
 			"confirmed by an album"
 		);
 		assert!(
-			client
-				.look_up(&query("Zqxv Nonexistent Artist 4821", &["Nothing"]))
+			find_picture(&http, &query("Zqxv Nonexistent Artist 4821", &["Nothing"]))
 				.unwrap()
 				.is_none()
 		);

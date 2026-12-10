@@ -1277,13 +1277,7 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let paths = StoragePaths::in_dir(dir.path());
 		let queue = SaveQueue::new(paths.clone());
-		let images = HashMap::from([(
-			"artist".to_owned(),
-			ArtistImage {
-				asset: None,
-				checked_at: 5,
-			},
-		)]);
+		let images = HashMap::from([("artist".to_owned(), ArtistImage::new(None, 5))]);
 		queue.push(job(0.3, None));
 		queue.push(images_job(images.clone()));
 		queue.flush().unwrap();

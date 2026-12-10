@@ -10,7 +10,7 @@ pub mod track;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use artist::{ARTIST_IMAGE_RETRY_SECS, ArtistImage, artist_key};
+pub use artist::{ARTIST_IMAGE_RETRY_SECS, ARTIST_LOOKUP_VERSION, ArtistImage, artist_key};
 pub use playlist::{Playlist, PlaylistError, PlaylistId, PlaylistStore};
 pub use queue::{PlaybackQueue, PreviousAction, RepeatMode};
 pub use theme::ThemeMode;
