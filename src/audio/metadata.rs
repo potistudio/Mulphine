@@ -312,6 +312,45 @@ pub fn dominant_accent_rgb(image: &DynamicImage) -> [u8; 3] {
 	sums[best].map(|sum| ((sum / weight) * 255.0).round().clamp(0.0, 255.0) as u8)
 }
 
+/// Number of colors [`artwork_gradient_rgb`] takes from an image.
+pub const ARTWORK_GRADIENT_STOPS: usize = 3;
+
+/// Average colors of an image's vertical strips, from left to right.
+///
+/// Unlike [`dominant_accent_rgb`], every visible pixel counts, greys and dark or light tones
+/// included, so that a gradient through these colors looks like the image itself. Mostly
+/// transparent pixels are skipped; a strip with none left takes the average of the whole image.
+/// Returns `None` when no pixel is visible.
+pub fn artwork_gradient_rgb(image: &DynamicImage) -> Option<[[u8; 3]; ARTWORK_GRADIENT_STOPS]> {
+	let thumbnail = image.thumbnail(48, 48).to_rgba8();
+	let width = thumbnail.width() as usize;
+	let mut sums = [[0u64; 3]; ARTWORK_GRADIENT_STOPS];
+	let mut counts = [0u64; ARTWORK_GRADIENT_STOPS];
+
+	for (x, _, pixel) in thumbnail.enumerate_pixels() {
+		let [r, g, b, a] = pixel.0;
+		if a < 128 {
+			continue;
+		}
+		let strip = x as usize * ARTWORK_GRADIENT_STOPS / width;
+		counts[strip] += 1;
+		for (sum, channel) in sums[strip].iter_mut().zip([r, g, b]) {
+			*sum += u64::from(channel);
+		}
+	}
+
+	let total = counts.iter().sum::<u64>();
+	if total == 0 {
+		return None;
+	}
+	let overall: [u64; 3] = std::array::from_fn(|channel| sums.iter().map(|sum| sum[channel]).sum());
+	let average = |sum: [u64; 3], count: u64| sum.map(|channel| ((channel + count / 2) / count) as u8);
+	Some(std::array::from_fn(|strip| match counts[strip] {
+		0 => average(overall, total),
+		count => average(sums[strip], count),
+	}))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
 	use std::fs;
@@ -454,6 +493,46 @@ pub(crate) mod tests {
 		assert_eq!(dominant_accent_rgb(&grey), FALLBACK_ACCENT_RGB);
 		let black = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(32, 32, Rgb([0, 0, 0])));
 		assert_eq!(dominant_accent_rgb(&black), FALLBACK_ACCENT_RGB);
+	}
+
+	#[test]
+	fn gradient_follows_the_image_from_left_to_right() {
+		let image = ImageBuffer::from_fn(96, 96, |x, _| match x {
+			0..32 => Rgb([200, 30, 40]),
+			32..64 => Rgb([30, 180, 60]),
+			_ => Rgb([20, 60, 220]),
+		});
+		assert_eq!(
+			artwork_gradient_rgb(&DynamicImage::ImageRgb8(image)),
+			Some([[200, 30, 40], [30, 180, 60], [20, 60, 220]])
+		);
+	}
+
+	#[test]
+	fn gradient_keeps_greys_and_dark_tones() {
+		// The accent falls back to a stock color for these; the gradient keeps the image's own.
+		let grey = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(96, 96, Rgb([120, 120, 120])));
+		assert_eq!(artwork_gradient_rgb(&grey), Some([[120, 120, 120]; 3]));
+		let black = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(96, 96, Rgb([0, 0, 0])));
+		assert_eq!(artwork_gradient_rgb(&black), Some([[0, 0, 0]; 3]));
+	}
+
+	#[test]
+	fn gradient_skips_transparent_pixels() {
+		let clear = DynamicImage::ImageRgba8(ImageBuffer::from_pixel(96, 96, Rgba([230, 20, 60, 0])));
+		assert_eq!(artwork_gradient_rgb(&clear), None);
+		// A strip with nothing visible takes the color of the rest of the image.
+		let image = ImageBuffer::from_fn(96, 96, |x, _| {
+			if x < 32 {
+				Rgba([0, 0, 0, 0])
+			} else {
+				Rgba([40, 90, 160, 255])
+			}
+		});
+		assert_eq!(
+			artwork_gradient_rgb(&DynamicImage::ImageRgba8(image)),
+			Some([[40, 90, 160]; 3])
+		);
 	}
 
 	#[test]

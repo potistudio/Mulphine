@@ -11,6 +11,26 @@
 	initial-value: rgb(250, 45, 72);
 }
 
+/* Colors of the player bar's gradient, taken from the artwork from left to right. Registered to
+   cross-fade between tracks like the tint above; transparent while there is no artwork. */
+@property --bar-tint-1 {
+	syntax: "<color>";
+	inherits: false;
+	initial-value: transparent;
+}
+
+@property --bar-tint-2 {
+	syntax: "<color>";
+	inherits: false;
+	initial-value: transparent;
+}
+
+@property --bar-tint-3 {
+	syntax: "<color>";
+	inherits: false;
+	initial-value: transparent;
+}
+
 .app {
 	/* `--accent-fill` carries white text (>= 4.5:1); `--accent-text` is for text and icons on
 	   neutral surfaces. `--accent` is kept as an alias of the text variant. */
@@ -2185,9 +2205,16 @@ button.hero-description {
 	padding: 0 18px 0 16px;
 	border-radius: var(--radius-xl);
 	background:
-		linear-gradient(90deg, color-mix(in srgb, var(--ambient-color) 10%, transparent), transparent 45%),
+		linear-gradient(
+			90deg,
+			color-mix(in srgb, var(--bar-tint-1) 20%, transparent),
+			color-mix(in srgb, var(--bar-tint-2) 14%, transparent) 24%,
+			color-mix(in srgb, var(--bar-tint-3) 8%, transparent) 44%,
+			transparent 64%
+		),
 		var(--glass-bg);
-	transition: var(--theme-transition);
+	transition: var(--theme-transition), --bar-tint-1 700ms var(--ease), --bar-tint-2 700ms var(--ease),
+		--bar-tint-3 700ms var(--ease);
 	animation: bar-in 600ms var(--spring) both;
 }
 

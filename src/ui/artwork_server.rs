@@ -70,7 +70,7 @@ fn artwork_response(asset: Option<&ArtworkAsset>) -> Response<Vec<u8>> {
 }
 
 /// Splits a base64 `data:` URI into its media type and decoded content.
-fn decode_data_uri(uri: &str) -> Option<(&str, Vec<u8>)> {
+pub(super) fn decode_data_uri(uri: &str) -> Option<(&str, Vec<u8>)> {
 	let (media_type, data) = uri.strip_prefix("data:")?.split_once(',')?;
 	let mime = media_type.strip_suffix(";base64")?;
 	Some((mime, BASE64.decode(data).ok()?))

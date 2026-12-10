@@ -1,10 +1,14 @@
 //! Floating playback bar at the bottom of the window.
 
+use std::sync::Arc;
+
 use dioxus::prelude::*;
 
 use super::app::{Route, use_ctx};
+use super::artwork_server::decode_data_uri;
 use super::icons;
 use super::widgets::{Artwork, Scrubber, VolumeControl};
+use crate::audio::metadata::{ARTWORK_GRADIENT_STOPS, artwork_gradient_rgb, decode_artwork};
 use crate::domain::{ArtworkId, RepeatMode, artist_key};
 
 /// Largest queue length the badge spells out.
@@ -62,6 +66,32 @@ pub fn queue_button_label(count: usize) -> String {
 		0 => "再生キューを表示".to_owned(),
 		count => format!("再生キューを表示（{count}曲）"),
 	}
+}
+
+/// Colors of the bar's gradient, taken from the current artwork by [`artwork_gradient_rgb`].
+///
+/// The artwork is decoded only when it changes, not on every change of the state.
+fn use_artwork_gradient() -> Memo<Option<[[u8; 3]; ARTWORK_GRADIENT_STOPS]>> {
+	let ctx = use_ctx();
+	let data_uri = use_memo(move || {
+		let state = ctx.state.read();
+		let artwork = state.queue.current.and_then(|id| state.artwork_for(id))?;
+		Some(Arc::clone(&artwork.data_uri))
+	});
+	use_memo(move || {
+		let (_, bytes) = decode_data_uri(&data_uri()?)?;
+		artwork_gradient_rgb(&decode_artwork(&bytes).ok()?)
+	})
+}
+
+/// Inline style handing the gradient colors to the stylesheet as `--bar-tint-1` and onwards.
+fn gradient_style(colors: &[[u8; 3]; ARTWORK_GRADIENT_STOPS]) -> String {
+	colors
+		.iter()
+		.enumerate()
+		.map(|(index, [r, g, b])| format!("--bar-tint-{}: rgb({r}, {g}, {b});", index + 1))
+		.collect::<Vec<_>>()
+		.join(" ")
 }
 
 /// Shuffle, previous, play/pause, next, and repeat buttons.
@@ -155,12 +185,14 @@ pub fn TransportControls(#[props(default)] large: bool) -> Element {
 pub fn PlayerBar() -> Element {
 	let ctx = use_ctx();
 	let info = use_now_playing();
+	let gradient = use_artwork_gradient();
 	let queued = use_queue_count();
 	let queue_open = (ctx.queue_open)();
 	let queue_label = queue_button_label(queued());
 	let info = info();
 	let duration = info.as_ref().map_or(0.0, |i| i.duration_secs);
 	let artwork_id = info.as_ref().and_then(|i| i.artwork_id.clone());
+	let tint = gradient().as_ref().map(gradient_style).unwrap_or_default();
 	let has_track = info.is_some();
 	let open_now_playing = move |_| {
 		if has_track {
@@ -170,7 +202,7 @@ pub fn PlayerBar() -> Element {
 	};
 
 	rsx! {
-		footer { class: "player-bar glass", "aria-label": "プレーヤー",
+		footer { class: "player-bar glass", style: tint, "aria-label": "プレーヤー",
 			div { class: "pb-left",
 				button {
 					class: "pb-artwork",
@@ -236,5 +268,13 @@ mod tests {
 		assert_eq!(badge_text(99), "99");
 		assert_eq!(badge_text(100), "99+");
 		assert_eq!(badge_text(12_345), "99+");
+	}
+
+	#[test]
+	fn gradient_colors_become_the_bar_tints() {
+		assert_eq!(
+			gradient_style(&[[1, 2, 3], [40, 50, 60], [200, 210, 220]]),
+			"--bar-tint-1: rgb(1, 2, 3); --bar-tint-2: rgb(40, 50, 60); --bar-tint-3: rgb(200, 210, 220);"
+		);
 	}
 }
