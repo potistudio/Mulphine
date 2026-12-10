@@ -1050,22 +1050,21 @@ p {
 	border-radius: 50%;
 }
 
-/* Frame of the current track's artwork. It clips the artwork sliding in and out on track
-   changes; isolation keeps the rounded corners clipping the moving layers in WebKit. */
+/* Box the current track's artwork rests in. On a track change the artwork slides out of it,
+   unclipped, fading away beside it while the next one slides in. */
 .artwork-slider {
 	position: relative;
 	flex: none;
-	overflow: hidden;
-	isolation: isolate;
 }
 
 .artwork-slider > .artwork {
 	position: absolute;
 	inset: 0;
-	border-radius: 0;
+	/* An artwork that slid out stays, invisible, until the next change; it must not catch clicks. */
+	pointer-events: none;
 }
 
-/* The artwork moves in whole; fading in on top would show the placeholder behind it. */
+/* The artwork fades in with its slide; fading the image in as well would show the placeholder. */
 .artwork-slider img {
 	animation: none;
 }
@@ -2270,6 +2269,9 @@ button.hero-description {
 .pb-artwork .artwork-slider.small {
 	width: 52px;
 	height: 52px;
+}
+
+.pb-artwork .artwork-slider.small > .artwork {
 	border-radius: 8px;
 	box-shadow: var(--shadow-art);
 }
@@ -2747,6 +2749,9 @@ button.hero-description {
 .artwork-slider.large {
 	width: 320px;
 	height: 320px;
+}
+
+.artwork-slider.large > .artwork {
 	border-radius: 18px;
 	box-shadow: 0 30px 80px color-mix(in srgb, var(--ambient-color) 45%, transparent), 0 12px 30px rgba(0, 0, 0, 0.25);
 }
@@ -3375,25 +3380,29 @@ button.hero-description {
 
 @keyframes slide-from-right {
 	from {
-		transform: translateX(100%);
+		opacity: 0;
+		transform: translateX(110%);
 	}
 }
 
 @keyframes slide-to-left {
 	to {
-		transform: translateX(-100%);
+		opacity: 0;
+		transform: translateX(-110%);
 	}
 }
 
 @keyframes slide-from-left {
 	from {
-		transform: translateX(-100%);
+		opacity: 0;
+		transform: translateX(-110%);
 	}
 }
 
 @keyframes slide-to-right {
 	to {
-		transform: translateX(100%);
+		opacity: 0;
+		transform: translateX(110%);
 	}
 }
 

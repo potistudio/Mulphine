@@ -177,7 +177,7 @@ fn use_artwork_slides() -> Memo<Vec<ArtworkSlide>> {
 /// Artwork of the current track that slides sideways when the track changes: to the left when
 /// playback moves on and to the right when it goes back.
 ///
-/// `class` sizes the frame, which clips the sliding artwork.
+/// `class` sizes the box the artwork rests in. The artwork leaves it while sliding, unclipped.
 #[component]
 pub fn CurrentArtwork(#[props(into)] class: String) -> Element {
 	let slides = use_artwork_slides();
