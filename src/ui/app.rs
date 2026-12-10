@@ -21,6 +21,7 @@ use super::player_bar::PlayerBar;
 use super::queue_drawer::QueueDrawer;
 use super::sidebar::Sidebar;
 use super::soundcloud::SoundCloudView;
+use super::title_bar::{TITLEBAR_HEIGHT, TitleBar};
 use super::widgets::TrackRows;
 use super::window_background;
 use super::youtube::YouTubeView;
@@ -403,6 +404,22 @@ impl Ctx {
 			artworks: None,
 			artist_images: Some(self.artist_images.peek().clone()),
 		});
+	}
+
+	/// Writes everything still waiting to be saved, synchronously, before the window goes away.
+	///
+	/// A change made just before closing would otherwise be lost with the background saver.
+	pub fn save_before_close(self) {
+		// A volume shortcut is committed after a short delay; without this the final value of a
+		// press shortly before closing would never reach the state or the queued save.
+		self.flush_pending_volume();
+		// Artist images found since the fetcher last saved them.
+		self.save_artist_images();
+		let queue = self.saver.peek().as_ref().map(|saver| Arc::clone(&saver.queue));
+		if let Some(queue) = queue {
+			// Nothing more can be reported while the window closes.
+			let _ = queue.flush();
+		}
 	}
 
 	// ----- Navigation and overlays -----
@@ -1181,9 +1198,6 @@ pub fn App() -> Element {
 		let _ = artist_wake.send(());
 	});
 
-	// Writes pending saves synchronously before the window goes away, so a change made just
-	// before closing is not lost with the background saver.
-	let save_queue = use_hook(|| ctx.saver.peek().as_ref().map(|saver| Arc::clone(&saver.queue)));
 	use_wry_event_handler(move |event, _| {
 		let closing = matches!(
 			event,
@@ -1192,22 +1206,14 @@ pub fn App() -> Element {
 				..
 			} | Event::LoopDestroyed
 		);
-		if !closing {
-			return;
-		}
-		// A volume shortcut is committed after a short delay; without this the final value of a
-		// press shortly before closing would never reach the state or the queued save.
-		ctx.flush_pending_volume();
-		// Artist images found since the fetcher last saved them.
-		ctx.save_artist_images();
-		if let Some(queue) = &save_queue {
-			// Nothing more can be reported while the window closes.
-			let _ = queue.flush();
+		if closing {
+			ctx.save_before_close();
 		}
 	});
 
 	let theme = use_memo(move || ctx.state.read().theme);
-	// Keeps the native title bar and the page background in step with the theme.
+	// Keeps the native parts of the window (the window buttons on macOS) and the page background
+	// in step with the theme.
 	use_effect(move || {
 		let mode = theme();
 		let (r, g, b, a) = window_background(mode);
@@ -1236,7 +1242,7 @@ pub fn App() -> Element {
 		div {
 			class: "app",
 			"data-theme": theme().as_str(),
-			style: "--ambient-color: rgb({r}, {g}, {b});",
+			style: "--ambient-color: rgb({r}, {g}, {b}); --titlebar-height: {TITLEBAR_HEIGHT}px;",
 			Sidebar {}
 			main { class: "main", Content {} }
 			PlayerBar {}
@@ -1245,6 +1251,7 @@ pub fn App() -> Element {
 			TrackMenuHost {}
 			ModalHost {}
 			ToastStack {}
+			TitleBar {}
 		}
 	}
 }

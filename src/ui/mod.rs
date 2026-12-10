@@ -15,11 +15,13 @@ mod queue_drawer;
 mod sidebar;
 mod soundcloud;
 mod streaming;
+mod title_bar;
 mod virtual_rows;
 mod widgets;
 mod youtube;
 
 pub use app::App;
+pub use title_bar::TITLEBAR_HEIGHT;
 
 use crate::domain::ThemeMode;
 

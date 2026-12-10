@@ -82,6 +82,8 @@
 		box-shadow 280ms var(--ease), fill 280ms var(--ease);
 
 	--sidebar-width: 248px;
+	/* `--titlebar-height` is set by `App` from `TITLEBAR_HEIGHT` (title_bar.rs), which also sizes
+	   the window. */
 	--player-height: 84px;
 	--player-gap: 16px;
 	--radius-sm: 6px;
@@ -608,6 +610,136 @@ p {
 	stroke-width: 3;
 }
 
+/* ----- Title bar ----- */
+
+/* Moves the window (title_bar.rs). It lies above every layer, so the window can be moved and its
+   buttons reached whatever is open; the layers keep their controls below it. */
+.titlebar {
+	position: fixed;
+	top: 0;
+	left: 0;
+	right: 0;
+	z-index: 90;
+	height: var(--titlebar-height);
+}
+
+/* Window buttons of the frameless window on Windows and Linux, styled after Windows 11. */
+.window-controls {
+	position: fixed;
+	top: 0;
+	right: 0;
+	z-index: 91;
+	display: flex;
+	height: var(--titlebar-height);
+}
+
+.window-control {
+	display: grid;
+	place-items: center;
+	width: 46px;
+	height: 100%;
+	color: var(--text);
+	transition: background-color 120ms var(--ease), color 120ms var(--ease);
+}
+
+.window-control:hover {
+	background: var(--row-hover);
+}
+
+.window-control:active {
+	color: var(--text-secondary);
+}
+
+.window-control.close:hover {
+	background: #c42b1c;
+	color: #ffffff;
+}
+
+.window-control.close:active {
+	background: rgba(196, 43, 28, 0.9);
+	color: rgba(255, 255, 255, 0.7);
+}
+
+.window-control .icon {
+	width: 10px;
+	height: 10px;
+}
+
+/* Resize handles of the frameless window: 4px strips along the edges and 8px squares at the
+   corners, above the window buttons. Their group is fixed too, so it takes no cell of the grid. */
+.window-resize {
+	position: fixed;
+	z-index: 92;
+}
+
+.window-resize > [data-resize] {
+	position: fixed;
+}
+
+.window-resize > [data-resize="n"] {
+	top: 0;
+	left: 8px;
+	right: 8px;
+	height: 4px;
+	cursor: ns-resize;
+}
+
+.window-resize > [data-resize="s"] {
+	bottom: 0;
+	left: 8px;
+	right: 8px;
+	height: 4px;
+	cursor: ns-resize;
+}
+
+.window-resize > [data-resize="e"] {
+	top: 8px;
+	right: 0;
+	bottom: 8px;
+	width: 4px;
+	cursor: ew-resize;
+}
+
+.window-resize > [data-resize="w"] {
+	top: 8px;
+	bottom: 8px;
+	left: 0;
+	width: 4px;
+	cursor: ew-resize;
+}
+
+.window-resize > [data-resize="ne"] {
+	top: 0;
+	right: 0;
+	width: 8px;
+	height: 8px;
+	cursor: nesw-resize;
+}
+
+.window-resize > [data-resize="se"] {
+	right: 0;
+	bottom: 0;
+	width: 8px;
+	height: 8px;
+	cursor: nwse-resize;
+}
+
+.window-resize > [data-resize="sw"] {
+	bottom: 0;
+	left: 0;
+	width: 8px;
+	height: 8px;
+	cursor: nesw-resize;
+}
+
+.window-resize > [data-resize="nw"] {
+	top: 0;
+	left: 0;
+	width: 8px;
+	height: 8px;
+	cursor: nwse-resize;
+}
+
 /* ----- Sidebar ----- */
 
 .sidebar {
@@ -627,7 +759,7 @@ p {
 	display: flex;
 	flex-direction: column;
 	gap: 14px;
-	padding: 20px 16px 10px;
+	padding: calc(var(--titlebar-height) + 20px) 16px 10px;
 }
 
 .sidebar-scroll {
@@ -861,6 +993,8 @@ p {
 	position: relative;
 	min-width: 0;
 	min-height: 0;
+	/* Below the title bar, unlike the sidebar, which runs up to the top edge of the window. */
+	margin-top: var(--titlebar-height);
 	overflow: hidden;
 }
 
@@ -2013,7 +2147,7 @@ button.hero-description {
 }
 
 .empty-state.welcome {
-	min-height: calc(100vh - 220px);
+	min-height: calc(100vh - var(--titlebar-height) - 220px);
 }
 
 .welcome-card {
@@ -2483,7 +2617,7 @@ button.hero-description {
 
 .queue-drawer {
 	position: fixed;
-	top: var(--player-gap);
+	top: calc(var(--titlebar-height) + var(--player-gap));
 	right: var(--player-gap);
 	bottom: calc(var(--player-height) + var(--player-gap) * 2);
 	/* Above the expanded Now Playing view (50) so the queue can be edited from there. */
@@ -2712,7 +2846,7 @@ button.hero-description {
 
 .np-queue {
 	position: absolute;
-	top: 18px;
+	top: calc(var(--titlebar-height) + 18px);
 	right: 22px;
 	z-index: 2;
 	background: var(--fill);
@@ -2725,7 +2859,7 @@ button.hero-description {
 
 .np-close {
 	position: absolute;
-	top: 18px;
+	top: calc(var(--titlebar-height) + 18px);
 	left: 50%;
 	z-index: 2;
 	width: 44px;
@@ -2809,7 +2943,7 @@ button.hero-description {
 	z-index: 70;
 	display: grid;
 	place-items: center;
-	padding: 24px;
+	padding: calc(var(--titlebar-height) + 24px) 24px 24px;
 	background: var(--scrim);
 	backdrop-filter: blur(6px);
 	-webkit-backdrop-filter: blur(6px);
@@ -2825,7 +2959,7 @@ button.hero-description {
 	display: flex;
 	flex-direction: column;
 	width: min(420px, 100%);
-	max-height: calc(100vh - 48px);
+	max-height: calc(100vh - var(--titlebar-height) - 48px);
 	border-radius: var(--radius-xl);
 	background: var(--bg-elevated);
 	border: 1px solid var(--glass-border);
@@ -3007,7 +3141,7 @@ button.hero-description {
 }
 
 .pick-list.tall {
-	max-height: min(420px, calc(100vh - 300px));
+	max-height: min(420px, calc(100vh - var(--titlebar-height) - 300px));
 	margin: 0;
 	padding: 0 14px 8px;
 }

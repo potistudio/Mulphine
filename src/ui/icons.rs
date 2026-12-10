@@ -1,7 +1,8 @@
 //! Inline SVG icons in the spirit of SF Symbols.
 //!
 //! Every icon is drawn on a 24×24 grid and uses `currentColor`, so it follows the text color of
-//! its container. Size is controlled with CSS through the `icon` class.
+//! its container. Size is controlled with CSS through the `icon` class. The window buttons of
+//! Windows and Linux are the exception: like the native ones, they are hairlines on a 10×10 grid.
 
 use dioxus::prelude::*;
 
@@ -17,6 +18,23 @@ fn Svg(children: Element, #[props(default = false)] filled: bool) -> Element {
 			stroke_width: "1.8",
 			stroke_linecap: "round",
 			stroke_linejoin: "round",
+			"aria-hidden": "true",
+			"focusable": "false",
+			{children}
+		}
+	}
+}
+
+/// `<svg>` wrapper of the window buttons: 1px lines on a 10×10 grid, sharp when drawn at 10px.
+#[component]
+fn WindowButtonSvg(children: Element) -> Element {
+	rsx! {
+		svg {
+			class: "icon",
+			view_box: "0 0 10 10",
+			fill: "none",
+			stroke: "currentColor",
+			stroke_width: "1",
 			"aria-hidden": "true",
 			"focusable": "false",
 			{children}
@@ -422,6 +440,40 @@ pub fn disc() -> Element {
 			circle { cx: "12", cy: "12", r: "8.6" }
 			circle { cx: "12", cy: "12", r: "2.6" }
 			path { d: "M12 5.6a6.4 6.4 0 0 1 6.4 6.4", stroke_width: "1.2", opacity: "0.6" }
+		}
+	}
+}
+
+pub fn window_minimize() -> Element {
+	rsx! {
+		WindowButtonSvg {
+			path { d: "M0 5.5h10" }
+		}
+	}
+}
+
+pub fn window_maximize() -> Element {
+	rsx! {
+		WindowButtonSvg {
+			rect { x: "0.5", y: "0.5", width: "9", height: "9", rx: "1" }
+		}
+	}
+}
+
+/// Two overlapping windows, shown in place of [`window_maximize`] while the window is maximized.
+pub fn window_restore() -> Element {
+	rsx! {
+		WindowButtonSvg {
+			rect { x: "0.5", y: "2.5", width: "7", height: "7", rx: "1" }
+			path { d: "M2.5 2.5v-1a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-1" }
+		}
+	}
+}
+
+pub fn window_close() -> Element {
+	rsx! {
+		WindowButtonSvg {
+			path { d: "M0.5 0.5l9 9M9.5 0.5l-9 9" }
 		}
 	}
 }

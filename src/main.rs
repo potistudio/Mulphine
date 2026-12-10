@@ -12,7 +12,7 @@ use dioxus::desktop::tao::window::Theme;
 use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
 use mulphine::domain::{ThemeMode, now_epoch_secs};
 use mulphine::storage::{StoragePaths, load_theme_from};
-use mulphine::ui::{STYLES, initial_page_style, window_background};
+use mulphine::ui::{STYLES, TITLEBAR_HEIGHT, initial_page_style, window_background};
 
 fn main() {
 	install_crash_log();
@@ -27,12 +27,14 @@ fn main() {
 		ThemeMode::Dark => Theme::Dark,
 	};
 
+	// The page draws the title bar itself, so it is added to the size of the content.
 	let window = WindowBuilder::new()
 		.with_title("Mulphine")
-		.with_inner_size(LogicalSize::new(1240.0, 800.0))
-		.with_min_inner_size(LogicalSize::new(920.0, 620.0))
+		.with_inner_size(LogicalSize::new(1240.0, 800.0 + TITLEBAR_HEIGHT))
+		.with_min_inner_size(LogicalSize::new(920.0, 620.0 + TITLEBAR_HEIGHT))
 		.with_theme(Some(native_theme))
 		.with_background_color(background);
+	let window = without_native_title_bar(window);
 
 	let config = Config::new()
 		.with_window(window)
@@ -48,6 +50,27 @@ fn main() {
 		));
 
 	dioxus::LaunchBuilder::new().with_cfg(config).launch(mulphine::ui::App);
+}
+
+/// Leaves the title bar to the page, which runs up to the top edge of the window.
+///
+/// macOS keeps its window buttons, over a transparent title bar.
+#[cfg(target_os = "macos")]
+fn without_native_title_bar(window: WindowBuilder) -> WindowBuilder {
+	use dioxus::desktop::tao::platform::macos::WindowBuilderExtMacOS;
+
+	window
+		.with_titlebar_transparent(true)
+		.with_title_hidden(true)
+		.with_fullsize_content_view(true)
+}
+
+/// Leaves the title bar to the page, which runs up to the top edge of the window.
+///
+/// The window has no frame at all; the page adds the window buttons and resize handles.
+#[cfg(not(target_os = "macos"))]
+fn without_native_title_bar(window: WindowBuilder) -> WindowBuilder {
+	window.with_decorations(false)
 }
 
 /// Appends every panic to the crash log, then runs the default hook.
