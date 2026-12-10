@@ -1050,9 +1050,10 @@ p {
 	border-radius: 50%;
 }
 
-/* Box the current track's artwork rests in. On a track change the artwork slides out of it,
-   unclipped, fading away beside it while the next one slides in. */
+/* Box the current track's artwork rests in. On a track change the artwork slides out of it by
+   `--slide-distance`, unclipped, and fades away while the next one slides and fades in. */
 .artwork-slider {
+	--slide-distance: 110%;
 	position: relative;
 	flex: none;
 }
@@ -2267,6 +2268,8 @@ button.hero-description {
 }
 
 .pb-artwork .artwork-slider.small {
+	/* Short enough for the artwork to stay inside the bar, 16px from its edge, while it slides. */
+	--slide-distance: 12px;
 	width: 52px;
 	height: 52px;
 }
@@ -3381,28 +3384,28 @@ button.hero-description {
 @keyframes slide-from-right {
 	from {
 		opacity: 0;
-		transform: translateX(110%);
+		transform: translateX(var(--slide-distance));
 	}
 }
 
 @keyframes slide-to-left {
 	to {
 		opacity: 0;
-		transform: translateX(-110%);
+		transform: translateX(calc(-1 * var(--slide-distance)));
 	}
 }
 
 @keyframes slide-from-left {
 	from {
 		opacity: 0;
-		transform: translateX(-110%);
+		transform: translateX(calc(-1 * var(--slide-distance)));
 	}
 }
 
 @keyframes slide-to-right {
 	to {
 		opacity: 0;
-		transform: translateX(110%);
+		transform: translateX(var(--slide-distance));
 	}
 }
 
