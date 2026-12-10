@@ -2727,6 +2727,19 @@ button.hero-description {
 	padding: 0 14px 8px;
 }
 
+/* Choices of a list that renders only those near the screen: padding stands in for the others, so
+   every choice is exactly `SONG_CHOICE_PITCH` below the previous one. */
+.pick-rows {
+	display: flex;
+	flex: none;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.pick-rows > .pick-item {
+	height: 44px;
+}
+
 .pick-item {
 	display: flex;
 	align-items: center;
