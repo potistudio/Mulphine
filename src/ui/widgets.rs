@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use dioxus::prelude::*;
 
 use super::app::{Ctx, Route, TrackMenu, use_ctx};
-use super::artwork_server::artwork_url;
+use super::artwork_server::{artist_image_url, artwork_url};
 use super::icons;
 use crate::audio::metadata::SUPPORTED_EXTENSIONS;
 use crate::domain::{ArtworkId, PlaylistId, Track, TrackId, artist_key, format_duration};
@@ -102,15 +102,17 @@ pub fn Artwork(artwork_id: Option<ArtworkId>, #[props(default, into)] class: Str
 /// Photo of an artist looked up online, or the artist's album artwork until one is found.
 ///
 /// The photo arrives in the background, so this follows the artist images, but re-renders only
-/// when the photo of this artist changes. The frame stays in place when it arrives; only the
-/// image fades in.
+/// when the photo of this artist changes. Like the artwork, it is loaded from its
+/// [`artist_image_url`] instead of travelling with the page. The frame stays in place when it
+/// arrives; only the image fades in.
 #[component]
 pub fn ArtistArtwork(name: String, artwork_id: Option<ArtworkId>, #[props(default, into)] class: String) -> Element {
 	let ctx = use_ctx();
 	let photo = use_memo(use_reactive!(|name| {
+		let key = artist_key(&name);
 		let images = ctx.artist_images.read();
-		let image = images.get(&artist_key(&name))?;
-		image.asset.as_ref().map(|asset| asset.data_uri.clone())
+		let image = images.get(&key).filter(|image| image.asset.is_some())?;
+		Some(artist_image_url(&key, image.checked_at))
 	}));
 	let photo = photo();
 	let artwork = if photo.is_none() {
@@ -120,8 +122,10 @@ pub fn ArtistArtwork(name: String, artwork_id: Option<ArtworkId>, #[props(defaul
 	};
 	rsx! {
 		div { class: "artwork {class}",
-			if let Some(uri) = photo {
-				img { src: "{uri}", alt: "", draggable: "false" }
+			// Separate branches, so that an arriving photo replaces the artwork with a new image that
+			// fades in.
+			if let Some(url) = photo {
+				img { src: "{url}", alt: "", draggable: "false" }
 			} else if let Some(url) = artwork {
 				img { src: "{url}", alt: "", draggable: "false" }
 			} else {
