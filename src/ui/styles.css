@@ -45,9 +45,11 @@
 	--danger-fill-hover: #bf1d15;
 	--danger-text: #c81e15;
 
+	/* `--window-bg` is the window itself, which the sidebar sits on, and `--bg` is the main box
+	   raised above it. `window_background` (mod.rs) repeats `--window-bg`. */
+	--window-bg: #f2f2f7;
 	--bg: #ffffff;
 	--bg-elevated: #ffffff;
-	--sidebar-bg: rgba(242, 242, 247, 0.86);
 	--glass-bg: rgba(255, 255, 255, 0.72);
 	--glass-border: rgba(0, 0, 0, 0.07);
 	--glass-highlight: rgba(255, 255, 255, 0.7);
@@ -72,6 +74,7 @@
 	--shadow-md: 0 6px 18px rgba(0, 0, 0, 0.08), 0 2px 6px rgba(0, 0, 0, 0.05);
 	--shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.16), 0 8px 20px rgba(0, 0, 0, 0.08);
 	--shadow-art: 0 10px 28px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.08);
+	--shadow-main: 0 0 0 1px rgba(0, 0, 0, 0.05), 0 2px 12px rgba(0, 0, 0, 0.05);
 
 	--np-bg: #f5f5f7;
 	--ambient-strength: 0.42;
@@ -86,10 +89,15 @@
 	   the window. */
 	--player-height: 84px;
 	--player-gap: 16px;
+	/* Gap between the main box and the right and bottom edges of the window. The player bar and the
+	   queue drawer keep `--player-gap` from those edges, so they float inside the box. */
+	--main-inset: 8px;
 	--radius-sm: 6px;
 	--radius-md: 10px;
 	--radius-lg: 14px;
 	--radius-xl: 20px;
+	/* Concentric with the corners of the player bar and the queue drawer inside the box. */
+	--radius-main: calc(var(--radius-xl) + var(--player-gap) - var(--main-inset));
 
 	color-scheme: light;
 }
@@ -101,9 +109,9 @@
 	--accent-soft: rgba(255, 100, 118, 0.16);
 	--danger-text: #ff6961;
 
+	--window-bg: #121214;
 	--bg: #1c1c1e;
 	--bg-elevated: #2c2c2e;
-	--sidebar-bg: rgba(36, 36, 38, 0.86);
 	--glass-bg: rgba(44, 44, 46, 0.7);
 	--glass-border: rgba(255, 255, 255, 0.08);
 	--glass-highlight: rgba(255, 255, 255, 0.06);
@@ -128,6 +136,7 @@
 	--shadow-md: 0 8px 22px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.3);
 	--shadow-lg: 0 28px 70px rgba(0, 0, 0, 0.55), 0 8px 24px rgba(0, 0, 0, 0.35);
 	--shadow-art: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
+	--shadow-main: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 2px 12px rgba(0, 0, 0, 0.4);
 
 	--np-bg: #121214;
 	--ambient-strength: 0.5;
@@ -149,7 +158,7 @@ body {
 	padding: 0;
 	height: 100%;
 	overflow: hidden;
-	background: #1c1c1e;
+	background: #121214;
 }
 
 #main {
@@ -161,7 +170,7 @@ body {
 	inset: 0;
 	display: grid;
 	grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
-	background: var(--bg);
+	background: var(--window-bg);
 	color: var(--text);
 	font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI",
 		"Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
@@ -748,10 +757,6 @@ p {
 	display: flex;
 	flex-direction: column;
 	min-height: 0;
-	background: var(--sidebar-bg);
-	backdrop-filter: blur(28px) saturate(180%);
-	-webkit-backdrop-filter: blur(28px) saturate(180%);
-	border-right: 1px solid var(--separator);
 	transition: var(--theme-transition);
 }
 
@@ -993,15 +998,21 @@ p {
 	position: relative;
 	min-width: 0;
 	min-height: 0;
-	/* Below the title bar, unlike the sidebar, which runs up to the top edge of the window. */
-	margin-top: var(--titlebar-height);
+	/* A box raised above the window, which shows around it: the title bar above, a narrow margin to
+	   the right and below. The sidebar sits on the window and runs up to its top edge. */
+	margin: var(--titlebar-height) var(--main-inset) var(--main-inset) 0;
+	border-radius: var(--radius-main);
+	background: var(--bg);
+	box-shadow: var(--shadow-main);
 	overflow: hidden;
+	transition: var(--theme-transition);
 }
 
 .content {
 	position: absolute;
 	inset: 0;
-	padding: 28px 40px calc(var(--player-height) + var(--player-gap) * 2 + 24px);
+	/* The bottom clears the player bar, measured from the bottom of the box rather than the window. */
+	padding: 28px 40px calc(var(--player-height) + var(--player-gap) * 2 + 24px - var(--main-inset));
 }
 
 .view {
@@ -2365,7 +2376,8 @@ button.hero-description {
 
 .player-bar {
 	position: fixed;
-	left: calc(var(--sidebar-width) + var(--player-gap));
+	/* As far inside the main box as from its right and bottom edges. */
+	left: calc(var(--sidebar-width) + var(--player-gap) - var(--main-inset));
 	right: var(--player-gap);
 	bottom: var(--player-gap);
 	z-index: 30;
@@ -2617,9 +2629,10 @@ button.hero-description {
 
 .queue-drawer {
 	position: fixed;
-	top: calc(var(--titlebar-height) + var(--player-gap));
+	/* As far inside the main box, and from the player bar, as from the box's right edge. */
+	top: calc(var(--titlebar-height) + var(--player-gap) - var(--main-inset));
 	right: var(--player-gap);
-	bottom: calc(var(--player-height) + var(--player-gap) * 2);
+	bottom: calc(var(--player-height) + var(--player-gap) * 2 - var(--main-inset));
 	/* Above the expanded Now Playing view (50) so the queue can be edited from there. */
 	z-index: 55;
 	display: flex;

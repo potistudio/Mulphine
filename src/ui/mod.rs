@@ -28,13 +28,14 @@ use crate::domain::ThemeMode;
 /// Global stylesheet, injected into the document head by the desktop entry point.
 pub const STYLES: &str = include_str!("styles.css");
 
-/// Window and page background of a theme as RGBA (`--bg` in the stylesheet).
+/// Window and page background of a theme as RGBA (`--window-bg` in the stylesheet), which shows
+/// behind the sidebar and around the main box.
 ///
 /// Used before the first paint so that the window opens in the right color without a flash.
 pub fn window_background(mode: ThemeMode) -> (u8, u8, u8, u8) {
 	match mode {
-		ThemeMode::Light => (255, 255, 255, 255),
-		ThemeMode::Dark => (28, 28, 30, 255),
+		ThemeMode::Light => (242, 242, 247, 255),
+		ThemeMode::Dark => (18, 18, 20, 255),
 	}
 }
 
@@ -53,9 +54,18 @@ mod tests {
 
 	#[test]
 	fn initial_page_style_matches_the_theme_background() {
-		assert_eq!(window_background(ThemeMode::Light), (255, 255, 255, 255));
-		assert!(initial_page_style(ThemeMode::Dark).contains("rgb(28, 28, 30)"));
+		assert_eq!(window_background(ThemeMode::Light), (242, 242, 247, 255));
+		assert!(initial_page_style(ThemeMode::Dark).contains("rgb(18, 18, 20)"));
 		assert!(initial_page_style(ThemeMode::Dark).contains("color-scheme: dark"));
-		assert!(initial_page_style(ThemeMode::Light).contains("rgb(255, 255, 255)"));
+		assert!(initial_page_style(ThemeMode::Light).contains("rgb(242, 242, 247)"));
+	}
+
+	#[test]
+	fn window_background_is_the_window_color_of_the_stylesheet() {
+		for mode in [ThemeMode::Light, ThemeMode::Dark] {
+			let (r, g, b, _) = window_background(mode);
+			let token = format!("--window-bg: #{r:02x}{g:02x}{b:02x};");
+			assert!(STYLES.contains(&token), "{token} is missing from the stylesheet");
+		}
 	}
 }
