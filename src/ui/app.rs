@@ -12,6 +12,7 @@ use dioxus::desktop::use_wry_event_handler;
 use dioxus::prelude::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use super::artist_images::run_artist_image_fetcher;
 use super::artwork_server::use_artwork_server;
 use super::content::Content;
 use super::modals::{ModalHost, ToastStack, TrackMenuHost};
@@ -24,11 +25,12 @@ use super::window_background;
 use crate::audio::metadata::FALLBACK_ACCENT_RGB;
 use crate::audio::{AudioBackend, AudioEngine, read_track_metadata, scan_paths};
 use crate::domain::{
-	AlbumSummary, ArtistSummary, ArtworkAsset, ArtworkId, PlaylistId, ThemeMode, TrackId, sorted_tracks,
+	AlbumSummary, ArtistImage, ArtistSummary, ArtworkAsset, ArtworkId, PlaylistId, ThemeMode, TrackId, sorted_tracks,
 };
 use crate::state::AppState;
 use crate::storage::{
-	PersistedState, StoragePaths, load_artworks_from, load_state_from, save_artworks_to, save_state_to,
+	PersistedState, StoragePaths, load_artist_images_from, load_artworks_from, load_state_from,
+	prune_unused_artist_images, save_artist_images_to, save_artworks_to, save_state_to,
 };
 
 /// Interval of the playback polling loop while audio plays (keeps the scrubber smooth).
@@ -63,7 +65,7 @@ pub enum Route {
 	/// Album identified by [`crate::domain::Track::album_key`].
 	AlbumDetail(String),
 	Artists,
-	/// Artist identified by [`super::widgets::artist_key`].
+	/// Artist identified by [`crate::domain::artist_key`].
 	ArtistDetail(String),
 	PlaylistDetail(PlaylistId),
 }
@@ -121,26 +123,32 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 	mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Snapshot handed to the background saver.
+/// Snapshot handed to the background saver. Each part is present only when it is to be written.
 struct SaveJob {
-	state: PersistedState,
-	/// Present only when the artwork cache changed.
+	state: Option<PersistedState>,
 	artworks: Option<HashMap<ArtworkId, ArtworkAsset>>,
+	artist_images: Option<HashMap<String, ArtistImage>>,
 }
 
 impl SaveJob {
-	/// Combines an older job with a newer one, keeping the newest artwork snapshot.
+	/// Combines an older job with a newer one, keeping the newest snapshot of each part.
 	fn merge(self, newer: SaveJob) -> SaveJob {
 		SaveJob {
-			state: newer.state,
+			state: newer.state.or(self.state),
 			artworks: newer.artworks.or(self.artworks),
+			artist_images: newer.artist_images.or(self.artist_images),
 		}
 	}
 
 	fn write(&self, paths: &StoragePaths) -> std::io::Result<()> {
-		save_state_to(&paths.state_file, &self.state)?;
+		if let Some(state) = &self.state {
+			save_state_to(&paths.state_file, state)?;
+		}
 		if let Some(artworks) = &self.artworks {
 			save_artworks_to(&paths.artwork_file, artworks)?;
+		}
+		if let Some(images) = &self.artist_images {
+			save_artist_images_to(&paths.artist_image_file, images)?;
 		}
 		Ok(())
 	}
@@ -224,6 +232,13 @@ pub struct Ctx {
 	pub albums: Memo<Rc<Vec<AlbumSummary>>>,
 	/// Artists of the library, rebuilt only when the library changes.
 	pub artists: Memo<Rc<Vec<ArtistSummary>>>,
+	/// Artist images looked up online, by [`crate::domain::artist_key`].
+	///
+	/// Kept apart from `state` because lookups finish one by one in the background; each only
+	/// re-renders the pictures of that artist.
+	pub artist_images: Signal<HashMap<String, ArtistImage>>,
+	/// Set when `artist_images` changed since it was last handed to the saver.
+	artist_images_dirty: CopyValue<bool>,
 	/// Volume applied by a keyboard shortcut but not stored in the state yet.
 	pub pending_volume: Signal<Option<f32>>,
 	/// Identifies the latest scheduled volume commit; older ones are skipped.
@@ -329,23 +344,50 @@ impl Ctx {
 			let result = f(&mut guard);
 			let artworks = guard.take_artworks_dirty().then(|| guard.artworks.clone());
 			let job = SaveJob {
-				state: guard.to_persisted(),
+				state: Some(guard.to_persisted()),
 				artworks,
+				artist_images: None,
 			};
 			(result, job)
 		};
 		self.sync_library_rev();
-		if let Some(saver) = self.saver.peek().as_ref() {
-			saver.queue.push(job);
-			// Fails only when the saver stopped; the close handler still flushes the queue.
-			let _ = saver.wake.send(());
-		}
+		self.queue_save(job);
 		result
 	}
 
 	/// Saves the current state.
 	pub fn save(self) {
 		self.update(|_| ());
+	}
+
+	/// Hands a job to the background saver.
+	fn queue_save(self, job: SaveJob) {
+		if let Some(saver) = self.saver.peek().as_ref() {
+			saver.queue.push(job);
+			// Fails only when the saver stopped; the close handler still flushes the queue.
+			let _ = saver.wake.send(());
+		}
+	}
+
+	/// Stores the outcome of an artist image lookup. It is saved by the next
+	/// [`Self::save_artist_images`].
+	pub fn record_artist_image(self, key: String, image: ArtistImage) {
+		let (mut images, mut dirty) = (self.artist_images, self.artist_images_dirty);
+		images.write().insert(key, image);
+		dirty.set(true);
+	}
+
+	/// Saves the artist images if they changed since they were last saved.
+	pub fn save_artist_images(self) {
+		let mut dirty = self.artist_images_dirty;
+		if !std::mem::take(&mut *dirty.write()) {
+			return;
+		}
+		self.queue_save(SaveJob {
+			state: None,
+			artworks: None,
+			artist_images: Some(self.artist_images.peek().clone()),
+		});
 	}
 
 	// ----- Navigation and overlays -----
@@ -876,21 +918,25 @@ window.addEventListener("keydown", (event) => {
 fn create_ctx(engine: AudioEngine) -> (Ctx, Option<StoragePaths>, Vec<String>) {
 	let paths = StoragePaths::default_location();
 	let mut warnings = Vec::new();
-	let (persisted, artworks) = match &paths {
+	let (persisted, artworks, mut artist_images) = match &paths {
 		Some(paths) => {
 			// Tracks whose files are missing are kept on purpose: they may live on a drive that
 			// is currently disconnected.
 			let state = load_state_from(&paths.state_file);
 			let artworks = load_artworks_from(&paths.artwork_file);
+			let artist_images = load_artist_images_from(&paths.artist_image_file);
 			warnings.extend(state.warning);
 			warnings.extend(artworks.warning);
-			(state.value, artworks.value)
+			warnings.extend(artist_images.warning);
+			(state.value, artworks.value, artist_images.value)
 		}
 		None => {
 			warnings.push("保存先のフォルダが見つからないため、ライブラリは保存されません".to_owned());
-			(PersistedState::default(), HashMap::new())
+			(PersistedState::default(), HashMap::new(), HashMap::new())
 		}
 	};
+	// Images of artists that left the library are dropped, and the cleaned cache is saved.
+	let artist_images_dirty = prune_unused_artist_images(&mut artist_images, &persisted.tracks) > 0;
 	let backend: Arc<dyn AudioBackend> = Arc::new(engine);
 	// Restoring also drops artwork that no track uses (see `AppState::artworks_dirty`).
 	let state = AppState::from_persisted(persisted, artworks, backend);
@@ -932,6 +978,8 @@ fn create_ctx(engine: AudioEngine) -> (Ctx, Option<StoragePaths>, Vec<String>) {
 		library,
 		albums,
 		artists,
+		artist_images: Signal::new(artist_images),
+		artist_images_dirty: CopyValue::new(artist_images_dirty),
 		pending_volume: Signal::new(None),
 		volume_seq: CopyValue::new(0),
 		saver: CopyValue::new(None),
@@ -1074,10 +1122,11 @@ pub fn App() -> Element {
 				wake,
 			}));
 			spawn(run_saver(ctx, queue, receiver));
-			// Write the artwork cache once when restoring cleaned it up.
+			// Write the image caches once when restoring cleaned them up.
 			if ctx.state.peek().artworks_dirty() {
 				ctx.save();
 			}
+			ctx.save_artist_images();
 		}
 		let (toast_wake, toast_receiver) = unbounded_channel();
 		let mut wake = ctx.toast_wake;
@@ -1098,6 +1147,17 @@ pub fn App() -> Element {
 		spawn(run_playback_poller(ctx, engine.clone()));
 		spawn(run_keyboard(ctx));
 	});
+	// Artist images are looked up in the background, again whenever the library changes.
+	let artist_wake = use_hook(|| {
+		let (wake, receiver) = unbounded_channel();
+		spawn(run_artist_image_fetcher(ctx, receiver));
+		wake
+	});
+	use_effect(move || {
+		let _ = (ctx.artists)();
+		// Fails only when the fetcher stopped together with the app.
+		let _ = artist_wake.send(());
+	});
 
 	// Writes pending saves synchronously before the window goes away, so a change made just
 	// before closing is not lost with the background saver.
@@ -1116,6 +1176,8 @@ pub fn App() -> Element {
 		// A volume shortcut is committed after a short delay; without this the final value of a
 		// press shortly before closing would never reach the state or the queued save.
 		ctx.flush_pending_volume();
+		// Artist images found since the fetcher last saved them.
+		ctx.save_artist_images();
 		if let Some(queue) = &save_queue {
 			// Nothing more can be reported while the window closes.
 			let _ = queue.flush();
@@ -1172,11 +1234,20 @@ mod tests {
 
 	fn job(volume: f32, artworks: Option<HashMap<ArtworkId, ArtworkAsset>>) -> SaveJob {
 		SaveJob {
-			state: PersistedState {
+			state: Some(PersistedState {
 				volume,
 				..PersistedState::default()
-			},
+			}),
 			artworks,
+			artist_images: None,
+		}
+	}
+
+	fn images_job(images: HashMap<String, ArtistImage>) -> SaveJob {
+		SaveJob {
+			state: None,
+			artworks: None,
+			artist_images: Some(images),
 		}
 	}
 
@@ -1202,6 +1273,33 @@ mod tests {
 	}
 
 	#[test]
+	fn save_jobs_write_only_the_parts_they_carry() {
+		let dir = tempfile::tempdir().unwrap();
+		let paths = StoragePaths::in_dir(dir.path());
+		let queue = SaveQueue::new(paths.clone());
+		let images = HashMap::from([("artist".to_owned(), ArtistImage::new(None, 5))]);
+		queue.push(job(0.3, None));
+		queue.push(images_job(images.clone()));
+		queue.flush().unwrap();
+		assert_eq!(
+			load_state_from(&paths.state_file).value.volume,
+			0.3,
+			"a later images-only job keeps the queued state"
+		);
+		assert_eq!(load_artist_images_from(&paths.artist_image_file).value, images);
+		assert!(!paths.artwork_file.exists());
+
+		std::fs::remove_file(&paths.state_file).unwrap();
+		queue.push(images_job(HashMap::new()));
+		queue.flush().unwrap();
+		assert!(
+			!paths.state_file.exists(),
+			"an images-only job leaves the state file alone"
+		);
+		assert!(load_artist_images_from(&paths.artist_image_file).value.is_empty());
+	}
+
+	#[test]
 	fn failed_flush_keeps_the_job_for_a_retry() {
 		let dir = tempfile::tempdir().unwrap();
 		// A directory where the state file should be makes every write fail.
@@ -1210,7 +1308,11 @@ mod tests {
 		let queue = SaveQueue::new(StoragePaths::in_dir(&blocked));
 		let mut state = PersistedState::default();
 		state.tracks.push(track("Kept", "A", "B"));
-		queue.push(SaveJob { state, artworks: None });
+		queue.push(SaveJob {
+			state: Some(state),
+			artworks: None,
+			artist_images: None,
+		});
 		assert!(queue.flush().is_err());
 		assert!(lock(&queue.pending).is_some(), "the job survives the failure");
 	}

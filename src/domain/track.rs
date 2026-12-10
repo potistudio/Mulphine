@@ -8,6 +8,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::artist::artist_key;
+
 /// Unique identifier of a track in the library.
 #[derive(Serialize, Deserialize, Hash, Eq, PartialEq, Copy, Clone, Debug)]
 #[serde(transparent)]
@@ -386,14 +388,14 @@ where
 	albums
 }
 
-/// Groups tracks by track artist (case-insensitive), sorted by artist name.
+/// Groups tracks by track artist ([`artist_key`]), sorted by artist name.
 pub fn artist_summaries<'a, I>(tracks: I) -> Vec<ArtistSummary>
 where
 	I: IntoIterator<Item = &'a Track>,
 {
 	let mut groups: HashMap<String, Vec<&Track>> = HashMap::new();
 	for track in tracks {
-		groups.entry(track.artist.to_lowercase()).or_default().push(track);
+		groups.entry(artist_key(&track.artist)).or_default().push(track);
 	}
 
 	let mut artists: Vec<ArtistSummary> = groups

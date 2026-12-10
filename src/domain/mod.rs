@@ -1,7 +1,8 @@
-//! Pure domain model: tracks, playlists, the playback queue, and appearance settings.
+//! Pure domain model: tracks, artists, playlists, the playback queue, and appearance settings.
 //!
 //! Nothing in this module performs I/O, so everything here is unit-testable in isolation.
 
+pub mod artist;
 pub mod playlist;
 pub mod queue;
 pub mod theme;
@@ -9,6 +10,7 @@ pub mod track;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use artist::{ARTIST_IMAGE_RETRY_SECS, ARTIST_LOOKUP_VERSION, ArtistImage, artist_key};
 pub use playlist::{Playlist, PlaylistError, PlaylistId, PlaylistStore};
 pub use queue::{PlaybackQueue, PreviousAction, RepeatMode};
 pub use theme::ThemeMode;

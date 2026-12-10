@@ -9,12 +9,12 @@ use super::app::{Modal, Route, use_ctx};
 use super::icons;
 use super::virtual_rows::{VirtualRowGroup, use_virtual_rows};
 use super::widgets::{
-	Artwork, ImportButton, ImportKind, PlaylistSlot, RowLead, TRACK_ROW_HEIGHT, TrackListHeader, TrackRow, TrackRows,
-	artist_key, summary_line, use_drag_state, use_playback_marker,
+	ArtistArtwork, Artwork, ImportButton, ImportKind, PlaylistSlot, RowLead, TRACK_ROW_HEIGHT, TrackListHeader,
+	TrackRow, TrackRows, summary_line, use_drag_state, use_playback_marker,
 };
 use crate::domain::{
-	AlbumSummary, ArtistSummary, ArtworkId, PlaylistId, SortField, SortOrder, Track, TrackId, contains_ignore_case,
-	normalize_query,
+	AlbumSummary, ArtistSummary, ArtworkId, PlaylistId, SortField, SortOrder, Track, TrackId, artist_key,
+	contains_ignore_case, normalize_query,
 };
 
 /// Sort options of the song list, in display order.
@@ -361,7 +361,11 @@ fn ArtistCard(artist: ArtistSummary) -> Element {
 			tabindex: "0",
 			title: "{artist.name}",
 			onclick: move |_| ctx.navigate(route.clone()),
-			Artwork { artwork_id: artist.artwork_id.clone(), class: "round" }
+			ArtistArtwork {
+				name: artist.name.clone(),
+				artwork_id: artist.artwork_id.clone(),
+				class: "round",
+			}
 			div { class: "card-title ellipsis", "{artist.name}" }
 			div { class: "card-subtitle ellipsis", "{meta}" }
 		}
@@ -452,7 +456,11 @@ fn ArtistDetail(artist: String) -> Element {
 	rsx! {
 		BackLink { label: "アーティスト", to: Route::Artists }
 		section { class: "detail-hero",
-			Artwork { artwork_id: summary.artwork_id.clone(), class: "hero-cover round" }
+			ArtistArtwork {
+				name: summary.name.clone(),
+				artwork_id: summary.artwork_id.clone(),
+				class: "hero-cover round",
+			}
 			div { class: "hero-info",
 				span { class: "eyebrow", "アーティスト" }
 				h1 { class: "hero-title", "{summary.name}" }

@@ -4,6 +4,7 @@
 //! obtains through [`app::use_ctx`].
 
 mod app;
+mod artist_images;
 mod artwork_server;
 mod content;
 mod icons;

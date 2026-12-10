@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dioxus::prelude::*;
 
-use super::app::{Route, TrackMenu, use_ctx};
-use super::artwork_server::artwork_url;
+use super::app::{Ctx, Route, TrackMenu, use_ctx};
+use super::artwork_server::{artist_image_url, artwork_url};
 use super::icons;
 use crate::audio::metadata::SUPPORTED_EXTENSIONS;
-use crate::domain::{ArtworkId, PlaylistId, Track, TrackId, format_duration};
+use crate::domain::{ArtworkId, PlaylistId, Track, TrackId, artist_key, format_duration};
 
 /// An immutable list of tracks shared between renders without copying the tracks.
 ///
@@ -53,11 +53,6 @@ pub fn use_playback_marker() -> Memo<(Option<TrackId>, bool)> {
 	})
 }
 
-/// Identifies an artist in [`Route::ArtistDetail`], matching how artists are grouped.
-pub fn artist_key(name: &str) -> String {
-	name.to_lowercase()
-}
-
 /// Formats a total running time the way Apple Music does, e.g. `2時間15分` or `42分`.
 pub fn format_total(secs: f64) -> String {
 	let minutes = if secs.is_finite() && secs > 0.0 {
@@ -77,24 +72,64 @@ pub fn summary_line(count: usize, total_secs: f64) -> String {
 	format!("{count}曲・{}", format_total(total_secs))
 }
 
-/// Album artwork, or a placeholder when there is none.
+/// Address of an album artwork, if the library has it.
 ///
 /// The image is loaded from its [`artwork_url`], so it does not travel with the page. Artwork ids
 /// are content hashes, so the image for an id never changes and is looked up without subscribing
 /// to the state.
+fn library_artwork_url(ctx: Ctx, artwork_id: Option<&ArtworkId>) -> Option<String> {
+	artwork_id
+		.filter(|id| ctx.state.peek().artworks.contains_key(*id))
+		.map(artwork_url)
+}
+
+/// Album artwork, or a placeholder when there is none.
 #[component]
 pub fn Artwork(artwork_id: Option<ArtworkId>, #[props(default, into)] class: String) -> Element {
 	let ctx = use_ctx();
-	let url = artwork_id
-		.as_ref()
-		.filter(|id| ctx.state.peek().artworks.contains_key(*id))
-		.map(artwork_url);
+	let url = library_artwork_url(ctx, artwork_id.as_ref());
 	rsx! {
 		div { class: "artwork {class}",
 			if let Some(url) = url {
 				img { src: "{url}", alt: "", draggable: "false" }
 			} else {
 				div { class: "artwork-placeholder", {icons::music_note()} }
+			}
+		}
+	}
+}
+
+/// Photo of an artist looked up online, or the artist's album artwork until one is found.
+///
+/// The photo arrives in the background, so this follows the artist images, but re-renders only
+/// when the photo of this artist changes. Like the artwork, it is loaded from its
+/// [`artist_image_url`] instead of travelling with the page. The frame stays in place when it
+/// arrives; only the image fades in.
+#[component]
+pub fn ArtistArtwork(name: String, artwork_id: Option<ArtworkId>, #[props(default, into)] class: String) -> Element {
+	let ctx = use_ctx();
+	let photo = use_memo(use_reactive!(|name| {
+		let key = artist_key(&name);
+		let images = ctx.artist_images.read();
+		let image = images.get(&key).filter(|image| image.asset.is_some())?;
+		Some(artist_image_url(&key, image.checked_at))
+	}));
+	let photo = photo();
+	let artwork = if photo.is_none() {
+		library_artwork_url(ctx, artwork_id.as_ref())
+	} else {
+		None
+	};
+	rsx! {
+		div { class: "artwork {class}",
+			// Separate branches, so that an arriving photo replaces the artwork with a new image that
+			// fades in.
+			if let Some(url) = photo {
+				img { src: "{url}", alt: "", draggable: "false" }
+			} else if let Some(url) = artwork {
+				img { src: "{url}", alt: "", draggable: "false" }
+			} else {
+				div { class: "artwork-placeholder", {icons::artist()} }
 			}
 		}
 	}
@@ -693,10 +728,5 @@ mod tests {
 		assert_eq!(drop_move(Some(2), 2), None, "dropping on itself moves nothing");
 		assert_eq!(drop_move(Some(0), 4), Some((0, 4)));
 		assert_eq!(drop_move(Some(4), 0), Some((4, 0)));
-	}
-
-	#[test]
-	fn keys_are_case_insensitive() {
-		assert_eq!(artist_key("Aimer"), "aimer");
 	}
 }

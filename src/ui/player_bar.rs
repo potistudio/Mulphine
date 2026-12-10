@@ -4,8 +4,8 @@ use dioxus::prelude::*;
 
 use super::app::{Route, use_ctx};
 use super::icons;
-use super::widgets::{Artwork, Scrubber, VolumeControl, artist_key};
-use crate::domain::{ArtworkId, RepeatMode};
+use super::widgets::{Artwork, Scrubber, VolumeControl};
+use crate::domain::{ArtworkId, RepeatMode, artist_key};
 
 /// Largest queue length the badge spells out.
 const BADGE_MAX: usize = 99;

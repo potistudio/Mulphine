@@ -1,8 +1,8 @@
-//! JSON persistence of the library, playlists, queue, and settings.
+//! JSON persistence of the library, playlists, queue, settings, and images.
 //!
-//! State and artwork are stored in two files so that frequent state saves (volume, queue, ...)
-//! do not rewrite the comparatively large artwork data. Every write is atomic: data goes to a
-//! uniquely named sibling `.tmp` file which then replaces the destination.
+//! State, artwork, and artist images are stored in separate files so that frequent state saves
+//! (volume, queue, ...) do not rewrite the comparatively large image data. Every write is atomic:
+//! data goes to a uniquely named sibling `.tmp` file which then replaces the destination.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -16,8 +16,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-	ArtworkAsset, ArtworkId, PlaybackQueue, Playlist, SortField, SortOrder, ThemeMode, Track, TrackId, now_epoch_secs,
-	sanitize_duration_secs,
+	ArtistImage, ArtworkAsset, ArtworkId, PlaybackQueue, Playlist, SortField, SortOrder, ThemeMode, Track, TrackId,
+	artist_key, now_epoch_secs, sanitize_duration_secs,
 };
 
 /// Version of the [`PersistedState`] layout written by this build.
@@ -27,6 +27,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const STATE_FILE_NAME: &str = "library.json";
 /// File name of the artwork cache.
 pub const ARTWORK_FILE_NAME: &str = "artwork.json";
+/// File name of the cache of artist images looked up online.
+pub const ARTIST_IMAGE_FILE_NAME: &str = "artist_images.json";
 /// File name of the crash log written by the desktop entry point.
 pub const CRASH_LOG_FILE_NAME: &str = "crash.log";
 
@@ -93,6 +95,7 @@ pub struct LoadOutcome<T> {
 pub struct StoragePaths {
 	pub state_file: PathBuf,
 	pub artwork_file: PathBuf,
+	pub artist_image_file: PathBuf,
 }
 
 impl StoragePaths {
@@ -101,6 +104,7 @@ impl StoragePaths {
 		Self {
 			state_file: dir.join(STATE_FILE_NAME),
 			artwork_file: dir.join(ARTWORK_FILE_NAME),
+			artist_image_file: dir.join(ARTIST_IMAGE_FILE_NAME),
 		}
 	}
 
@@ -303,6 +307,17 @@ pub fn load_artworks_from(path: &Path) -> LoadOutcome<HashMap<ArtworkId, Artwork
 	load_json(path)
 }
 
+/// Saves the artist images, keyed by [`artist_key`], to `path` atomically, with keys in sorted order.
+pub fn save_artist_images_to(path: &Path, images: &HashMap<String, ArtistImage>) -> io::Result<()> {
+	let sorted: BTreeMap<&String, &ArtistImage> = images.iter().collect();
+	save_json(path, &sorted)
+}
+
+/// Loads the artist images from `path`. Missing or corrupt files yield an empty cache.
+pub fn load_artist_images_from(path: &Path) -> LoadOutcome<HashMap<String, ArtistImage>> {
+	load_json(path)
+}
+
 /// Removes tracks whose audio file no longer exists, together with every reference to them.
 ///
 /// Returns the ids of the removed tracks. Paths whose existence cannot be determined (for
@@ -331,6 +346,17 @@ where
 	let before = artworks.len();
 	artworks.retain(|id, _| used.contains(id));
 	before - artworks.len()
+}
+
+/// Drops the images of artists that no track credits. Returns how many entries were removed.
+pub fn prune_unused_artist_images<'a, I>(images: &mut HashMap<String, ArtistImage>, tracks: I) -> usize
+where
+	I: IntoIterator<Item = &'a Track>,
+{
+	let used: HashSet<String> = tracks.into_iter().map(|t| artist_key(&t.artist)).collect();
+	let before = images.len();
+	images.retain(|key, _| used.contains(key));
+	before - images.len()
 }
 
 /// Clamps a stored volume to `0.0..=1.0`, replacing non-finite values with full volume.
@@ -435,6 +461,48 @@ mod tests {
 		let loaded = load_artworks_from(&path);
 		assert_eq!(loaded.warning, None);
 		assert_eq!(loaded.value, artworks);
+	}
+
+	#[test]
+	fn artist_images_round_trip() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join(ARTIST_IMAGE_FILE_NAME);
+		let images = HashMap::from([
+			(
+				"yoasobi".to_owned(),
+				ArtistImage::new(
+					Some(ArtworkAsset {
+						data_uri: "data:image/jpeg;base64,AAAA".into(),
+						accent_rgb: [4, 5, 6],
+					}),
+					10,
+				),
+			),
+			("米津玄師".to_owned(), ArtistImage::new(None, 20)),
+		]);
+		save_artist_images_to(&path, &images).unwrap();
+		let loaded = load_artist_images_from(&path);
+		assert_eq!(loaded.warning, None);
+		assert_eq!(loaded.value, images);
+
+		assert!(load_artist_images_from(&dir.path().join("nope.json")).value.is_empty());
+		fs::write(&path, b"{ broken").unwrap();
+		let corrupt = load_artist_images_from(&path);
+		assert!(corrupt.value.is_empty());
+		assert!(corrupt.warning.is_some());
+	}
+
+	#[test]
+	fn images_of_artists_without_tracks_are_pruned() {
+		let dir = tempfile::tempdir().unwrap();
+		// Both sample tracks credit "Artist"; the key ignores case.
+		let state = sample_state(dir.path());
+		let image = ArtistImage::new(None, 0);
+		let mut images = HashMap::from([("artist".to_owned(), image.clone()), ("gone".to_owned(), image)]);
+		assert_eq!(prune_unused_artist_images(&mut images, &state.tracks), 1);
+		assert!(images.contains_key("artist"));
+		assert_eq!(prune_unused_artist_images(&mut images, std::iter::empty()), 1);
+		assert!(images.is_empty());
 	}
 
 	#[test]
