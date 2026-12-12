@@ -1,0 +1,526 @@
+//! Tracks on SoundCloud: searching, opening track and playlist addresses, and their artwork.
+//!
+//! The answers come from the API of SoundCloud's web app ([`soundcloud_api`]), whose objects are
+//! undocumented, so every field may be missing.
+
+use std::collections::HashMap;
+
+use serde::Deserialize;
+
+use super::client::{Http, LookupError};
+use super::soundcloud_api::{self, Collection};
+use crate::audio::metadata::{UNKNOWN_ARTIST, process_artwork};
+use crate::domain::{ArtworkAsset, ArtworkId, Track, TrackId, TrackSource, now_epoch_secs, sanitize_duration_secs};
+
+/// Tracks requested per search.
+const SEARCH_LIMIT: &str = "40";
+/// Most tracks requested by id at once (the API's own limit is 50).
+const TRACKS_PER_REQUEST: usize = 50;
+/// Most tracks of a playlist that are opened.
+const MAX_PLAYLIST_TRACKS: usize = 500;
+/// Largest artwork accepted, in bytes.
+const MAX_ARTWORK_BYTES: u64 = 8 * 1024 * 1024;
+
+/// A track found on SoundCloud.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundCloudTrack {
+	/// SoundCloud's numeric id of the track.
+	pub id: u64,
+	/// Address of the track's page.
+	pub url: String,
+	pub title: String,
+	/// Artist credited by the publisher, or else the name of the account that uploaded it.
+	pub artist: String,
+	/// Album credited by the publisher.
+	pub album: Option<String>,
+	/// Length of what plays: only the preview for [`Self::preview_only`] tracks.
+	pub duration_secs: f64,
+	/// Address of the artwork (or the uploader's picture) in SoundCloud's 100×100 size.
+	artwork_url: Option<String>,
+	/// Only a preview can be played, usually because the track is reserved for subscribers.
+	pub preview_only: bool,
+	/// SoundCloud lets the track be played here at all.
+	pub playable: bool,
+}
+
+impl SoundCloudTrack {
+	/// Address of the artwork in a size for lists (100×100), if it has one.
+	pub fn thumbnail_url(&self) -> Option<&str> {
+		self.artwork_url.as_deref()
+	}
+
+	/// Address of the artwork in 500×500, the size stored with the track.
+	pub fn large_artwork_url(&self) -> Option<String> {
+		self.artwork_url
+			.as_deref()
+			.map(|url| url.replacen("-large.", "-t500x500.", 1))
+	}
+
+	/// A new track of this SoundCloud track, ready for [`crate::state::AppState`]. Its artwork is
+	/// downloaded separately ([`SoundCloudCatalog::artwork`]).
+	///
+	/// Each track counts as an album of its own (titled after the publisher's album or the track)
+	/// unless the publisher names the album.
+	pub fn to_track(&self) -> Track {
+		Track {
+			id: TrackId::random(),
+			path: Default::default(),
+			title: self.title.clone(),
+			artist: self.artist.clone(),
+			album: self.album.clone().unwrap_or_else(|| self.title.clone()),
+			album_artist: Some(self.artist.clone()),
+			track_number: None,
+			disc_number: None,
+			duration_secs: self.duration_secs,
+			artwork_id: None,
+			added_at: now_epoch_secs(),
+			source: TrackSource::SoundCloud {
+				id: self.id,
+				url: self.url.clone(),
+			},
+		}
+	}
+}
+
+/// Returns `true` when `text` is the address of something on SoundCloud, such as a track or a
+/// playlist, rather than search terms.
+pub fn is_soundcloud_url(text: &str) -> bool {
+	let text = text.trim();
+	let rest = text
+		.strip_prefix("https://")
+		.or_else(|| text.strip_prefix("http://"))
+		.unwrap_or(text);
+	let host = rest
+		.split(['/', '?', '#'])
+		.next()
+		.unwrap_or_default()
+		.to_ascii_lowercase();
+	matches!(
+		host.as_str(),
+		"soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com"
+	) && rest.len() > host.len() + 1
+}
+
+/// Searches and opens tracks on SoundCloud. Requests are sent right away: the user waits for them.
+pub struct SoundCloudCatalog {
+	http: Http,
+}
+
+impl Default for SoundCloudCatalog {
+	fn default() -> Self {
+		Self {
+			http: Http::unthrottled(),
+		}
+	}
+}
+
+impl SoundCloudCatalog {
+	/// Creates a catalog that trusts the root certificates of the operating system.
+	pub fn new() -> Self {
+		Self::default()
+	}
+
+	/// Tracks that match `query`, the best matches first. Blocks for one or a few requests.
+	pub fn search(&self, query: &str) -> Result<Vec<SoundCloudTrack>, LookupError> {
+		let page: Collection<ApiTrack> = soundcloud_api::api(
+			&self.http,
+			"search/tracks",
+			&[("q", query.trim()), ("limit", SEARCH_LIMIT)],
+		)?;
+		Ok(page
+			.collection
+			.iter()
+			.filter_map(ApiTrack::to_soundcloud_track)
+			.collect())
+	}
+
+	/// The track at `url`, or the tracks of the playlist or album at `url`, in order.
+	///
+	/// Addresses of anything else, such as an account, yield no tracks.
+	pub fn open_url(&self, url: &str) -> Result<Vec<SoundCloudTrack>, LookupError> {
+		let url = url.trim();
+		let url = if url.starts_with("http") {
+			url.to_owned()
+		} else {
+			format!("https://{url}")
+		};
+		let resolved: Resolved = soundcloud_api::api(&self.http, "resolve", &[("url", &url)])?;
+		match resolved.kind.as_str() {
+			"track" => Ok(resolved.track.to_soundcloud_track().into_iter().collect()),
+			"playlist" => self.complete(resolved.tracks),
+			_ => Ok(Vec::new()),
+		}
+	}
+
+	/// The playlist tracks `tracks` in full: the API sends only the ids of most of them.
+	fn complete(&self, mut tracks: Vec<ApiTrack>) -> Result<Vec<SoundCloudTrack>, LookupError> {
+		tracks.truncate(MAX_PLAYLIST_TRACKS);
+		let missing: Vec<u64> = tracks.iter().filter(|t| t.title.is_none()).map(|t| t.id).collect();
+		let mut fetched: HashMap<u64, ApiTrack> = HashMap::new();
+		for ids in missing.chunks(TRACKS_PER_REQUEST) {
+			let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+			let page: Vec<ApiTrack> = soundcloud_api::api(&self.http, "tracks", &[("ids", &ids)])?;
+			fetched.extend(page.into_iter().map(|t| (t.id, t)));
+		}
+		Ok(tracks
+			.iter()
+			.filter_map(|t| match t.title {
+				Some(_) => t.to_soundcloud_track(),
+				None => fetched.get(&t.id)?.to_soundcloud_track(),
+			})
+			.collect())
+	}
+
+	/// Downloads the artwork of `track` in the size stored with tracks. `None` when it has none
+	/// or it cannot be decoded.
+	pub fn artwork(&self, track: &SoundCloudTrack) -> Result<Option<(ArtworkId, ArtworkAsset)>, LookupError> {
+		let Some(url) = track.large_artwork_url() else {
+			return Ok(None);
+		};
+		let bytes = self.http.get(&url, &[], MAX_ARTWORK_BYTES)?;
+		Ok(process_artwork(&bytes).ok())
+	}
+}
+
+/// Answer of `resolve`: a track, a playlist (with its tracks), or anything else.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Resolved {
+	kind: String,
+	tracks: Vec<ApiTrack>,
+	#[serde(flatten)]
+	track: ApiTrack,
+}
+
+/// A track of the API.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub(super) struct ApiTrack {
+	pub(super) id: u64,
+	title: Option<String>,
+	permalink_url: Option<String>,
+	artwork_url: Option<String>,
+	/// Length in milliseconds of what plays.
+	duration: Option<u64>,
+	streamable: Option<bool>,
+	/// `ALLOW`, `MONETIZE`, `SNIP` (preview only), or `BLOCK`.
+	policy: Option<String>,
+	user: Option<ApiUser>,
+	publisher_metadata: Option<PublisherMetadata>,
+	pub(super) media: Option<Media>,
+	/// Lets the stream addresses of this track be requested.
+	pub(super) track_authorization: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+struct ApiUser {
+	username: Option<String>,
+	avatar_url: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+struct PublisherMetadata {
+	artist: Option<String>,
+	album_title: Option<String>,
+}
+
+/// The encodings a track can be streamed in.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub(super) struct Media {
+	pub(super) transcodings: Vec<Transcoding>,
+}
+
+/// One encoding of a track. `url` answers with the address of the stream itself.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub(super) struct Transcoding {
+	pub(super) url: Option<String>,
+	pub(super) preset: Option<String>,
+	/// Only a preview of the track.
+	pub(super) snipped: Option<bool>,
+	pub(super) format: Option<Format>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub(super) struct Format {
+	/// `progressive`, `hls`, or an encrypted kind.
+	pub(super) protocol: Option<String>,
+	pub(super) mime_type: Option<String>,
+}
+
+/// Returns the text if it holds more than white space.
+fn non_blank(text: Option<&str>) -> Option<&str> {
+	text.map(str::trim).filter(|text| !text.is_empty())
+}
+
+impl ApiTrack {
+	/// The track as shown to the user, or `None` when it lacks an id or a title.
+	fn to_soundcloud_track(&self) -> Option<SoundCloudTrack> {
+		let title = non_blank(self.title.as_deref())?;
+		if self.id == 0 {
+			return None;
+		}
+		let user = self.user.as_ref();
+		let publisher = self.publisher_metadata.as_ref();
+		let artist = non_blank(publisher.and_then(|p| p.artist.as_deref()))
+			.or_else(|| non_blank(user.and_then(|u| u.username.as_deref())))
+			.unwrap_or(UNKNOWN_ARTIST);
+		let artwork_url = [self.artwork_url.as_deref(), user.and_then(|u| u.avatar_url.as_deref())]
+			.into_iter()
+			.flatten()
+			.find(|url| url.starts_with("https://") && !url.contains("default_avatar"))
+			.map(str::to_owned);
+		let transcodings = self.media.as_ref().map_or(&[][..], |m| &m.transcodings);
+		let playable_kinds: Vec<&Transcoding> = transcodings.iter().filter(|t| t.stream_kind().is_some()).collect();
+		let policy = self.policy.as_deref().unwrap_or_default();
+		Some(SoundCloudTrack {
+			id: self.id,
+			url: self
+				.permalink_url
+				.clone()
+				.unwrap_or_else(|| format!("https://api.soundcloud.com/tracks/{}", self.id)),
+			title: title.to_owned(),
+			artist: artist.to_owned(),
+			album: non_blank(publisher.and_then(|p| p.album_title.as_deref())).map(str::to_owned),
+			duration_secs: sanitize_duration_secs(self.duration.unwrap_or_default() as f64 / 1000.0),
+			artwork_url,
+			preview_only: policy == "SNIP"
+				|| (!playable_kinds.is_empty() && playable_kinds.iter().all(|t| t.snipped == Some(true))),
+			playable: self.streamable != Some(false) && policy != "BLOCK" && !playable_kinds.is_empty(),
+		})
+	}
+}
+
+/// How the audio of a [`Transcoding`] is delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StreamKind {
+	/// One file.
+	Progressive,
+	/// An HLS playlist of segments that form one file when joined.
+	Hls,
+}
+
+/// Audio formats the player can decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Codec {
+	/// AAC in (fragmented) MP4.
+	Aac,
+	Mp3,
+}
+
+impl Codec {
+	/// File extension of the downloaded audio.
+	pub(super) fn extension(self) -> &'static str {
+		match self {
+			Self::Aac => "m4a",
+			Self::Mp3 => "mp3",
+		}
+	}
+}
+
+impl Transcoding {
+	/// How the audio is delivered and encoded, or `None` when the player cannot play it: it is
+	/// encrypted, adaptive (a playlist of playlists), or Opus, which the decoder lacks.
+	pub(super) fn stream_kind(&self) -> Option<(StreamKind, Codec)> {
+		self.url.as_ref()?;
+		let format = self.format.as_ref()?;
+		let kind = match format.protocol.as_deref()? {
+			"progressive" => StreamKind::Progressive,
+			"hls" => StreamKind::Hls,
+			_ => return None,
+		};
+		let mime = format.mime_type.as_deref()?.to_ascii_lowercase();
+		let codec = if mime.starts_with("audio/mp4") {
+			Codec::Aac
+		} else if mime.starts_with("audio/mpeg") && !mime.contains("url") {
+			Codec::Mp3
+		} else {
+			return None;
+		};
+		Some((kind, codec))
+	}
+
+	/// Ordering key of the encodings: full tracks first, then AAC at the highest bit rate, then
+	/// MP3. Smaller is better.
+	pub(super) fn rank(&self) -> Option<(bool, Codec, u32)> {
+		let (_, codec) = self.stream_kind()?;
+		let bit_rate = self
+			.preset
+			.as_deref()
+			.and_then(|preset| preset.rsplit('_').next())
+			.and_then(|rate| rate.strip_suffix('k'))
+			.and_then(|rate| rate.parse::<u32>().ok())
+			.unwrap_or(0);
+		Some((self.snipped == Some(true), codec, u32::MAX - bit_rate))
+	}
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+	use super::*;
+
+	/// A track as `search/tracks` describes it (shortened).
+	pub(crate) const TRACK_JSON: &str = r#"{"id":293,"kind":"track","title":"Flickermood",
+		"permalink_url":"https://soundcloud.com/forss/flickermood",
+		"artwork_url":"https://i1.sndcdn.com/artworks-000067273316-smsiqx-large.jpg",
+		"duration":213886,"full_duration":213890,"streamable":true,"policy":"ALLOW",
+		"track_authorization":"token",
+		"publisher_metadata":{"id":293,"artist":"Forss","album_title":null},
+		"user":{"id":183,"username":"Forss","avatar_url":"https://i1.sndcdn.com/avatars-1-large.jpg"},
+		"media":{"transcodings":[
+			{"url":"https://api-v2.soundcloud.com/media/soundcloud:tracks:293/a/stream/hls","preset":"aac_160k",
+			"snipped":false,"format":{"protocol":"hls","mime_type":"audio/mp4; codecs=\"mp4a.40.2\""}},
+			{"url":"https://api-v2.soundcloud.com/media/soundcloud:tracks:293/b/stream/hls","preset":"aac_96k",
+			"snipped":false,"format":{"protocol":"hls","mime_type":"audio/mp4; codecs=\"mp4a.40.2\""}},
+			{"url":"https://api-v2.soundcloud.com/media/soundcloud:tracks:293/c/stream/hls","preset":"abr_sq",
+			"snipped":false,"format":{"protocol":"hls","mime_type":"audio/mpegurl"}}]}}"#;
+
+	fn transcoding(protocol: &str, mime: &str, preset: &str, snipped: bool) -> Transcoding {
+		Transcoding {
+			url: Some("https://example.com/stream".into()),
+			preset: Some(preset.into()),
+			snipped: Some(snipped),
+			format: Some(Format {
+				protocol: Some(protocol.into()),
+				mime_type: Some(mime.into()),
+			}),
+		}
+	}
+
+	#[test]
+	fn api_tracks_become_tracks_of_the_library() {
+		let api: ApiTrack = serde_json::from_str(TRACK_JSON).unwrap();
+		let found = api.to_soundcloud_track().unwrap();
+		assert_eq!(found.id, 293);
+		assert_eq!(found.title, "Flickermood");
+		assert_eq!(found.artist, "Forss");
+		assert_eq!(found.album, None);
+		assert!((found.duration_secs - 213.886).abs() < 1e-9);
+		assert!(found.playable && !found.preview_only);
+		assert_eq!(
+			found.large_artwork_url().as_deref(),
+			Some("https://i1.sndcdn.com/artworks-000067273316-smsiqx-t500x500.jpg")
+		);
+
+		let track = found.to_track();
+		assert_eq!(
+			track.album, "Flickermood",
+			"a track without album is an album of its own"
+		);
+		assert_eq!(track.album_artist.as_deref(), Some("Forss"));
+		assert_eq!(track.soundcloud_id(), Some(293));
+		assert_eq!(track.path, std::path::PathBuf::new());
+	}
+
+	#[test]
+	fn missing_fields_fall_back_or_skip_the_track() {
+		let bare: ApiTrack =
+			serde_json::from_str(r#"{"id":5,"title":"  Song ","user":{"username":"uploader"}}"#).unwrap();
+		let found = bare.to_soundcloud_track().unwrap();
+		assert_eq!(found.title, "Song");
+		assert_eq!(found.artist, "uploader");
+		assert_eq!(found.thumbnail_url(), None);
+		assert!(!found.playable, "no encoding the player can decode");
+
+		let untitled: ApiTrack = serde_json::from_str(r#"{"id":5,"kind":"track"}"#).unwrap();
+		assert_eq!(untitled.to_soundcloud_track(), None);
+		let avatar_only: ApiTrack = serde_json::from_str(
+			r#"{"id":6,"title":"T","artwork_url":null,"user":{"avatar_url":"https://i1.sndcdn.com/avatars-9-large.jpg"}}"#,
+		)
+		.unwrap();
+		assert!(
+			avatar_only
+				.to_soundcloud_track()
+				.unwrap()
+				.thumbnail_url()
+				.is_some_and(|url| url.contains("avatars-9")),
+			"the uploader's picture stands in for missing artwork"
+		);
+	}
+
+	#[test]
+	fn previews_and_blocked_tracks_are_marked() {
+		let mut api: ApiTrack = serde_json::from_str(TRACK_JSON).unwrap();
+		api.policy = Some("SNIP".into());
+		assert!(api.to_soundcloud_track().unwrap().preview_only);
+		api.policy = Some("BLOCK".into());
+		assert!(!api.to_soundcloud_track().unwrap().playable);
+		api.policy = None;
+		api.streamable = Some(false);
+		assert!(!api.to_soundcloud_track().unwrap().playable);
+	}
+
+	#[test]
+	fn only_decodable_encodings_are_ranked_full_aac_first() {
+		let aac160 = transcoding("hls", "audio/mp4; codecs=\"mp4a.40.2\"", "aac_160k", false);
+		let aac96 = transcoding("hls", "audio/mp4; codecs=\"mp4a.40.2\"", "aac_96k", false);
+		let mp3 = transcoding("progressive", "audio/mpeg", "mp3_1_0", false);
+		let preview = transcoding("hls", "audio/mp4", "aac_160k", true);
+		assert_eq!(aac160.stream_kind(), Some((StreamKind::Hls, Codec::Aac)));
+		assert_eq!(mp3.stream_kind(), Some((StreamKind::Progressive, Codec::Mp3)));
+		let mut ranked = [&preview, &mp3, &aac96, &aac160];
+		ranked.sort_by_key(|t| t.rank());
+		assert_eq!(ranked, [&aac160, &aac96, &mp3, &preview]);
+
+		for unplayable in [
+			transcoding("hls", "audio/mpegurl", "abr_sq", false),
+			transcoding("hls", "audio/ogg; codecs=\"opus\"", "opus_0_0", false),
+			transcoding("ctr-encrypted-hls", "audio/mp4", "aac_160k", false),
+			Transcoding::default(),
+		] {
+			assert_eq!(unplayable.stream_kind(), None, "{unplayable:?}");
+		}
+	}
+
+	#[test]
+	fn soundcloud_addresses_are_told_from_search_terms() {
+		for url in [
+			"https://soundcloud.com/forss/flickermood",
+			"soundcloud.com/forss/sets/soulhack",
+			"  https://m.soundcloud.com/forss/flickermood?si=1 ",
+			"http://www.SoundCloud.com/forss",
+		] {
+			assert!(is_soundcloud_url(url), "{url}");
+		}
+		for text in [
+			"forss flickermood",
+			"https://soundcloud.com/",
+			"https://example.com/soundcloud.com/x",
+			"soundcloud",
+		] {
+			assert!(!is_soundcloud_url(text), "{text}");
+		}
+	}
+
+	#[test]
+	fn resolved_playlists_list_their_tracks() {
+		let json =
+			format!(r#"{{"kind":"playlist","id":9,"title":"Set","tracks":[{TRACK_JSON},{{"id":77,"kind":"track"}}]}}"#);
+		let resolved: Resolved = serde_json::from_str(&json).unwrap();
+		assert_eq!(resolved.kind, "playlist");
+		assert_eq!(resolved.tracks.len(), 2);
+		assert_eq!(resolved.tracks[1].title, None, "only the id of later tracks is sent");
+
+		let resolved: Resolved = serde_json::from_str(TRACK_JSON).unwrap();
+		assert_eq!(resolved.kind, "track");
+		assert_eq!(resolved.track.id, 293);
+	}
+
+	/// Run with `cargo test -- --ignored soundcloud_catalog` to check against the live service.
+	#[test]
+	#[ignore = "sends requests to soundcloud.com"]
+	fn soundcloud_catalog_finds_tracks_in_the_live_service() {
+		let catalog = SoundCloudCatalog::new();
+		let found = catalog.search("forss flickermood").unwrap();
+		assert!(found.iter().any(|t| t.id == 293 && t.playable), "{found:?}");
+		let opened = catalog.open_url("https://soundcloud.com/forss/flickermood").unwrap();
+		assert_eq!(opened.iter().map(|t| t.id).collect::<Vec<_>>(), [293]);
+		let playlist = catalog.open_url("https://soundcloud.com/forss/sets/soulhack").unwrap();
+		assert!(playlist.len() > 5, "later tracks are completed: {}", playlist.len());
+		assert!(catalog.artwork(&opened[0]).unwrap().is_some());
+	}
+}

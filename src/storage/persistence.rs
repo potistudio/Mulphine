@@ -46,6 +46,8 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub struct PersistedState {
 	pub schema_version: u32,
 	pub tracks: Vec<Track>,
+	/// Streamed tracks outside the library that the queue refers to.
+	pub stream_tracks: Vec<Track>,
 	pub playlists: Vec<Playlist>,
 	pub queue: PlaybackQueue,
 	pub theme: ThemeMode,
@@ -60,6 +62,7 @@ impl Default for PersistedState {
 		Self {
 			schema_version: SCHEMA_VERSION,
 			tracks: Vec::new(),
+			stream_tracks: Vec::new(),
 			playlists: Vec::new(),
 			queue: PlaybackQueue::default(),
 			theme: ThemeMode::default(),
@@ -72,13 +75,16 @@ impl Default for PersistedState {
 }
 
 impl PersistedState {
-	/// Removes playlist and queue references to tracks that are not in `tracks`.
+	/// Removes playlist references to tracks that are not in `tracks`, and queue references to
+	/// tracks that are in neither `tracks` nor `stream_tracks`.
 	pub fn prune_dangling_references(&mut self) {
-		let known: HashSet<TrackId> = self.tracks.iter().map(|t| t.id).collect();
+		let library: HashSet<TrackId> = self.tracks.iter().map(|t| t.id).collect();
 		for playlist in &mut self.playlists {
-			playlist.track_ids.retain(|id| known.contains(id));
+			playlist.track_ids.retain(|id| library.contains(id));
 		}
-		self.queue.retain_tracks(|id| known.contains(&id));
+		let streams: HashSet<TrackId> = self.stream_tracks.iter().map(|t| t.id).collect();
+		self.queue
+			.retain_tracks(|id| library.contains(&id) || streams.contains(&id));
 	}
 }
 
@@ -111,6 +117,12 @@ impl StoragePaths {
 	/// The platform's local data directory for Mulphine, if the home directory can be determined.
 	pub fn default_location() -> Option<Self> {
 		ProjectDirs::from("com", "potistudio", "Mulphine").map(|dirs| Self::in_dir(dirs.data_local_dir()))
+	}
+
+	/// The platform's cache directory for Mulphine, such as `~/Library/Caches/com.potistudio.Mulphine`
+	/// on macOS. Holds files that can be downloaded again, like streamed tracks.
+	pub fn default_cache_dir() -> Option<PathBuf> {
+		ProjectDirs::from("com", "potistudio", "Mulphine").map(|dirs| dirs.cache_dir().to_owned())
 	}
 
 	/// Location of the crash log, e.g. `%LOCALAPPDATA%\potistudio\Mulphine\crash.log` on Windows.
@@ -273,7 +285,8 @@ pub fn load_state_from(path: &Path) -> LoadOutcome<PersistedState> {
 		};
 	}
 	outcome.value.volume = sanitize_volume(outcome.value.volume);
-	for track in &mut outcome.value.tracks {
+	let state = &mut outcome.value;
+	for track in state.tracks.iter_mut().chain(&mut state.stream_tracks) {
 		track.duration_secs = sanitize_duration_secs(track.duration_secs);
 	}
 	outcome.value.prune_dangling_references();
@@ -321,11 +334,11 @@ pub fn load_artist_images_from(path: &Path) -> LoadOutcome<HashMap<String, Artis
 /// Removes tracks whose audio file no longer exists, together with every reference to them.
 ///
 /// Returns the ids of the removed tracks. Paths whose existence cannot be determined (for
-/// example due to permissions) are kept.
+/// example due to permissions) are kept, and so are streamed tracks, which have no file.
 pub fn reconcile_missing_tracks(state: &mut PersistedState) -> Vec<TrackId> {
 	let mut removed = Vec::new();
 	state.tracks.retain(|track| {
-		let exists = track.path.try_exists().unwrap_or(true);
+		let exists = !track.source.is_file() || track.path.try_exists().unwrap_or(true);
 		if !exists {
 			removed.push(track.id);
 		}
@@ -591,6 +604,48 @@ mod tests {
 		let loaded = load_state_from(&path).value;
 		assert_eq!(loaded.tracks[0].duration_secs, 0.0);
 		assert_eq!(loaded.tracks[1].duration_secs, crate::domain::MAX_DURATION_SECS);
+	}
+
+	#[test]
+	fn streamed_tracks_have_no_file_to_reconcile_and_old_saves_are_files() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut state = sample_state(dir.path());
+		let mut streamed = track("Streamed", "Uploader", "Streamed");
+		streamed.path = PathBuf::new();
+		streamed.source = crate::domain::TrackSource::SoundCloud {
+			id: 293,
+			url: "https://soundcloud.com/forss/flickermood".to_owned(),
+		};
+		state.tracks.push(streamed.clone());
+		assert!(reconcile_missing_tracks(&mut state).is_empty());
+
+		let mut queued = streamed.clone();
+		queued.id = TrackId::random();
+		state.stream_tracks.push(queued.clone());
+		state.queue.add_to_queue(queued.id);
+		let path = dir.path().join(STATE_FILE_NAME);
+		save_state_to(&path, &state).unwrap();
+		let loaded = load_state_from(&path).value;
+		assert_eq!(loaded.tracks.last(), Some(&streamed));
+		assert_eq!(loaded.stream_tracks, [queued.clone()]);
+		assert!(
+			loaded.queue.up_next.contains(&queued.id),
+			"streams in the queue are kept"
+		);
+
+		let json = fs::read_to_string(&path).unwrap();
+		assert_eq!(
+			json.matches("\"source\"").count(),
+			2,
+			"files are saved without a source"
+		);
+		let old: Track = serde_json::from_str(
+			r#"{"id":"00000000-0000-4000-8000-000000000000","path":"/a.mp3","title":"T","artist":"A",
+			"album":"B","album_artist":null,"track_number":null,"disc_number":null,"duration_secs":1.0,
+			"artwork_id":null,"added_at":0}"#,
+		)
+		.unwrap();
+		assert!(old.source.is_file());
 	}
 
 	#[test]

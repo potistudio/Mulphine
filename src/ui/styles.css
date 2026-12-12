@@ -1364,6 +1364,82 @@ p {
 	opacity: 0.3;
 }
 
+/* ----- SoundCloud ----- */
+
+.soundcloud-bar {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 14px 0 4px;
+}
+
+.soundcloud-field {
+	flex: 1;
+	max-width: 560px;
+	height: 36px;
+}
+
+.soundcloud-field input {
+	font-size: 14px;
+}
+
+.soundcloud-bar .button {
+	height: 36px;
+}
+
+/* Three actions instead of the single "…" of library rows. */
+.soundcloud-row,
+.soundcloud-table .track-row.header {
+	--actions: 92px;
+}
+
+.soundcloud-row .cell.title {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+}
+
+.row-tag {
+	flex: none;
+	padding: 1px 6px;
+	border-radius: 4px;
+	background: var(--fill);
+	color: var(--text-secondary);
+	font-size: 10px;
+	font-weight: 600;
+}
+
+.soundcloud-row.unavailable .cell.title > .ellipsis,
+.soundcloud-row.unavailable .cell.artist,
+.soundcloud-row.unavailable .artwork {
+	opacity: 0.45;
+}
+
+.row-action.saved:disabled {
+	color: var(--accent-text);
+	opacity: 1;
+}
+
+.lead-now .spinner {
+	width: 16px;
+	height: 16px;
+}
+
+.spinner.large {
+	width: 26px;
+	height: 26px;
+	border-width: 3px;
+	margin-bottom: 6px;
+}
+
+.play-button .spinner {
+	width: 16px;
+	height: 16px;
+	border-color: color-mix(in srgb, var(--bg) 35%, transparent);
+	border-top-color: var(--bg);
+}
+
 /* ----- Card grids ----- */
 
 .card-grid {

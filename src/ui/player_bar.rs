@@ -68,10 +68,11 @@ pub fn queue_button_label(count: usize) -> String {
 #[component]
 pub fn TransportControls(#[props(default)] large: bool) -> Element {
 	let ctx = use_ctx();
-	let (playing, shuffled, repeat, has_track) = {
+	let (playing, buffering, shuffled, repeat, has_track) = {
 		let state = ctx.state.read();
 		(
 			state.is_playing,
+			state.buffering,
 			state.queue.shuffled,
 			state.queue.repeat,
 			state.queue.current.is_some(),
@@ -88,7 +89,11 @@ pub fn TransportControls(#[props(default)] large: bool) -> Element {
 		RepeatMode::All => "リピート：すべて",
 		RepeatMode::One => "リピート：1曲",
 	};
-	let play_label = if playing { "一時停止" } else { "再生" };
+	let play_label = match (playing, buffering) {
+		(true, true) => "読み込み中（一時停止）",
+		(true, false) => "一時停止",
+		(false, _) => "再生",
+	};
 
 	rsx! {
 		div { class: "transport{size}",
@@ -114,7 +119,9 @@ pub fn TransportControls(#[props(default)] large: bool) -> Element {
 				"aria-label": play_label,
 				disabled: !has_track,
 				onclick: move |_| ctx.toggle_play(),
-				if playing {
+				if playing && buffering {
+					span { class: "spinner" }
+				} else if playing {
 					{icons::pause()}
 				} else {
 					{icons::play()}

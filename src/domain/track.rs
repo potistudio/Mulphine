@@ -38,10 +38,34 @@ pub struct ArtworkAsset {
 	pub accent_rgb: [u8; 3],
 }
 
-/// A single audio file in the library.
+/// Where the audio of a track comes from.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TrackSource {
+	/// A file on this computer, at [`Track::path`].
+	#[default]
+	File,
+	/// A track streamed from SoundCloud. [`Track::path`] is empty.
+	SoundCloud {
+		/// SoundCloud's numeric id of the track.
+		id: u64,
+		/// Address of the track's page on soundcloud.com.
+		url: String,
+	},
+}
+
+impl TrackSource {
+	/// Returns `true` for a file on this computer.
+	pub fn is_file(&self) -> bool {
+		matches!(self, Self::File)
+	}
+}
+
+/// A single song: an audio file in the library, or a track streamed from SoundCloud.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Track {
 	pub id: TrackId,
+	/// Audio file of the track. Empty for streamed tracks (see [`Self::source`]).
 	pub path: PathBuf,
 	pub title: String,
 	pub artist: String,
@@ -53,9 +77,20 @@ pub struct Track {
 	pub artwork_id: Option<ArtworkId>,
 	/// Time the track was imported, in seconds since the Unix epoch.
 	pub added_at: u64,
+	/// Where the audio comes from. Files are the default, so older saves still load.
+	#[serde(default, skip_serializing_if = "TrackSource::is_file")]
+	pub source: TrackSource,
 }
 
 impl Track {
+	/// SoundCloud's id of a streamed track.
+	pub fn soundcloud_id(&self) -> Option<u64> {
+		match self.source {
+			TrackSource::SoundCloud { id, .. } => Some(id),
+			TrackSource::File => None,
+		}
+	}
+
 	/// Artist credited for the album: the album artist when present, otherwise the track artist.
 	pub fn display_album_artist(&self) -> &str {
 		self.tagged_album_artist().unwrap_or(&self.artist)
@@ -441,6 +476,7 @@ pub(crate) mod tests {
 			duration_secs: 180.0,
 			artwork_id: None,
 			added_at: 0,
+			source: TrackSource::File,
 		}
 	}
 

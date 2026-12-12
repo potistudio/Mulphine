@@ -1,17 +1,25 @@
 //! Information looked up on the internet: artist images from Deezer, and from SoundCloud for
-//! artists that Deezer has none of.
+//! artists that Deezer has none of; and tracks streamed from SoundCloud.
 //!
-//! Only artist names and album titles are sent; track titles are compared on this computer.
-//! Lookups block, so callers run them on a blocking thread; [`pending_lookups`] tells which
-//! artists need one, and callers store the results.
+//! For artist images only artist names and album titles are sent; track titles are compared on
+//! this computer. Lookups block, so callers run them on a blocking thread; [`pending_lookups`]
+//! tells which artists need one, and callers store the results.
+//!
+//! [`SoundCloudCatalog`] searches SoundCloud for the terms the user enters, and
+//! [`SoundCloudStreams`] downloads the tracks the user plays.
 
 mod client;
 mod deezer;
 mod soundcloud;
+mod soundcloud_api;
+mod soundcloud_catalog;
+mod soundcloud_stream;
 
 use std::collections::{HashMap, HashSet};
 
 pub use client::{ArtistImageClient, Lookup, LookupError};
+pub use soundcloud_catalog::{SoundCloudCatalog, SoundCloudTrack, is_soundcloud_url};
+pub use soundcloud_stream::{MAX_CACHE_BYTES, SoundCloudStreams};
 
 use crate::audio::metadata::{UNKNOWN_ALBUM, UNKNOWN_ARTIST};
 use crate::domain::{ArtistImage, ArtistSummary, Track, TrackId, VARIOUS_ARTISTS, artist_key};

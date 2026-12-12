@@ -3,5 +3,7 @@
 pub mod engine;
 pub mod metadata;
 
-pub use engine::{AudioBackend, AudioCommand, AudioEngine, AudioSnapshot, NullAudioBackend, TrackFinished};
+pub use engine::{
+	AudioBackend, AudioCommand, AudioEngine, AudioSnapshot, AudioSource, NullAudioBackend, StreamFetcher, TrackFinished,
+};
 pub use metadata::{MetadataError, is_supported_audio_file, normalize_path, read_track_metadata, scan_paths};

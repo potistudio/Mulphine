@@ -396,6 +396,15 @@ pub fn clock() -> Element {
 	}
 }
 
+/// Streaming from SoundCloud.
+pub fn cloud() -> Element {
+	rsx! {
+		Svg {
+			path { d: "M7 18.5h10.25a4.25 4.25 0 0 0 .6-8.46A6 6 0 0 0 6.3 10.6 4 4 0 0 0 7 18.5Z" }
+		}
+	}
+}
+
 /// Placeholder used where a track or album has no artwork.
 pub fn disc() -> Element {
 	rsx! {

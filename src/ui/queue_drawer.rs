@@ -67,9 +67,9 @@ struct Listing {
 }
 
 /// Builds the entries of `ids`, keeping the original indices even when a track is missing.
-fn entries(
+fn entries<'a>(
 	ids: &[TrackId],
-	tracks: &HashMap<TrackId, Track>,
+	track: impl Fn(TrackId) -> Option<&'a Track>,
 	order: impl Iterator<Item = usize>,
 	limit: usize,
 ) -> Vec<Entry> {
@@ -86,7 +86,7 @@ fn entries(
 	order
 		.filter_map(|index| {
 			let id = ids.get(index)?;
-			let track = tracks.get(id)?;
+			let track = track(*id)?;
 			Some(Entry {
 				track_id: *id,
 				index,
@@ -139,11 +139,16 @@ fn QueueContents(on_close: EventHandler<MouseEvent>) -> Element {
 		let state = ctx.state.read();
 		let queue = &state.queue;
 		Listing {
-			manual: entries(&queue.up_next, &state.tracks, 0..queue.up_next.len(), LIST_LIMIT),
-			context: entries(&queue.upcoming, &state.tracks, 0..queue.upcoming.len(), LIST_LIMIT),
+			manual: entries(&queue.up_next, |id| state.track(id), 0..queue.up_next.len(), LIST_LIMIT),
+			context: entries(
+				&queue.upcoming,
+				|id| state.track(id),
+				0..queue.upcoming.len(),
+				LIST_LIMIT,
+			),
 			history: entries(
 				&queue.history,
-				&state.tracks,
+				|id| state.track(id),
 				(0..queue.history.len()).rev(),
 				LIST_LIMIT,
 			),
@@ -407,7 +412,7 @@ mod tests {
 			.map(|index| if index % 2 == 0 { a.id } else { b.id })
 			.collect();
 
-		let list = entries(&ids, &tracks, 0..ids.len(), LIST_LIMIT);
+		let list = entries(&ids, |id| tracks.get(&id), 0..ids.len(), LIST_LIMIT);
 		assert_eq!(list.len(), LIST_LIMIT, "the list is cut off at the limit");
 		let indices: Vec<usize> = list.iter().map(|e| e.index).collect();
 		assert_eq!(
@@ -423,7 +428,7 @@ mod tests {
 		assert_eq!(list[LIST_LIMIT - 1].track_id, b.id);
 
 		// A limit of zero renders nothing but still needs no special casing.
-		assert!(entries(&ids, &tracks, 0..ids.len(), 0).is_empty());
+		assert!(entries(&ids, |id| tracks.get(&id), 0..ids.len(), 0).is_empty());
 	}
 
 	#[test]
@@ -434,12 +439,12 @@ mod tests {
 		let ids = vec![a.id, missing, b.id, a.id];
 		let tracks = HashMap::from([(a.id, a.clone()), (b.id, b.clone())]);
 
-		let list = entries(&ids, &tracks, 0..ids.len(), LIST_LIMIT);
+		let list = entries(&ids, |id| tracks.get(&id), 0..ids.len(), LIST_LIMIT);
 		let summary: Vec<(usize, usize, &str)> =
 			list.iter().map(|e| (e.index, e.occurrence, e.title.as_str())).collect();
 		assert_eq!(summary, vec![(0, 0, "A"), (2, 0, "B"), (3, 1, "A")]);
 
-		let newest_first = entries(&ids, &tracks, (0..ids.len()).rev(), 2);
+		let newest_first = entries(&ids, |id| tracks.get(&id), (0..ids.len()).rev(), 2);
 		let indices: Vec<usize> = newest_first.iter().map(|e| e.index).collect();
 		assert_eq!(indices, vec![3, 2]);
 	}

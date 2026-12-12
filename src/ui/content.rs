@@ -7,6 +7,7 @@ use dioxus::prelude::*;
 
 use super::app::{Modal, Route, use_ctx};
 use super::icons;
+use super::soundcloud::SoundCloudPage;
 use super::virtual_rows::{VirtualRowGroup, use_virtual_rows};
 use super::widgets::{
 	ArtistArtwork, Artwork, ImportButton, ImportKind, PlaylistSlot, RowLead, TRACK_ROW_HEIGHT, TrackListHeader,
@@ -63,7 +64,7 @@ pub fn Content() -> Element {
 			div { class: "view",
 				if !query.is_empty() {
 					SearchResults {}
-				} else if library_empty() && !matches!(route, Route::PlaylistDetail(_)) {
+				} else if library_empty() && !matches!(route, Route::PlaylistDetail(_) | Route::SoundCloud) {
 					EmptyLibrary {}
 				} else {
 					{
@@ -85,6 +86,9 @@ pub fn Content() -> Element {
 							},
 							Route::PlaylistDetail(id) => rsx! {
 								PlaylistDetail { id }
+							},
+							Route::SoundCloud => rsx! {
+								SoundCloudPage {}
 							},
 						}
 					}
@@ -813,6 +817,12 @@ fn EmptyLibrary() -> Element {
 						disabled: importing,
 						{icons::folder()}
 						span { "フォルダを追加" }
+					}
+					button {
+						class: "button secondary large",
+						onclick: move |_| ctx.navigate(Route::SoundCloud),
+						{icons::cloud()}
+						span { "SoundCloud で探す" }
 					}
 				}
 				if importing {

@@ -10,10 +10,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::audio::{AudioBackend, AudioCommand, AudioSnapshot, NullAudioBackend, normalize_path};
+use crate::audio::{AudioBackend, AudioCommand, AudioSnapshot, AudioSource, NullAudioBackend, normalize_path};
 use crate::domain::{
 	AlbumSummary, ArtistSummary, ArtworkAsset, ArtworkId, PlaybackQueue, PlaylistStore, PreviousAction, RepeatMode,
-	SortField, SortOrder, ThemeMode, Track, TrackId, album_summaries, artist_summaries, sorted_tracks,
+	SortField, SortOrder, ThemeMode, Track, TrackId, TrackSource, album_summaries, artist_summaries, now_epoch_secs,
+	sorted_tracks,
 };
 use crate::storage::{PersistedState, prune_unused_artworks};
 
@@ -54,6 +55,14 @@ fn needs_normalization(path: &Path) -> bool {
 		.any(|segment| segment == "." || segment == "..")
 }
 
+/// Where the audio engine finds the audio of `track`.
+fn audio_source(track: &Track) -> AudioSource {
+	match track.source {
+		TrackSource::File => AudioSource::File(track.path.clone()),
+		TrackSource::SoundCloud { id, .. } => AudioSource::SoundCloud(id),
+	}
+}
+
 /// Library duration of a track as a [`Duration`], or `None` when it is unknown.
 fn known_duration(track: &Track) -> Option<Duration> {
 	Duration::try_from_secs_f64(track.duration_secs)
@@ -63,7 +72,11 @@ fn known_duration(track: &Track) -> Option<Duration> {
 
 /// The whole application state.
 pub struct AppState {
+	/// The library.
 	pub tracks: HashMap<TrackId, Track>,
+	/// Streamed tracks that are played without being in the library, such as SoundCloud search
+	/// results. The queue may refer to them like to library tracks; see [`Self::track`].
+	pub streams: HashMap<TrackId, Track>,
 	/// Library order (import order).
 	pub track_order: Vec<TrackId>,
 	pub artworks: HashMap<ArtworkId, ArtworkAsset>,
@@ -77,6 +90,8 @@ pub struct AppState {
 	pub sort_order: SortOrder,
 	/// Whether the user expects audio to be playing (the play/pause button state).
 	pub is_playing: bool,
+	/// The loaded track is a stream that is still being downloaded.
+	pub buffering: bool,
 	/// Playback position of the current track, refreshed by [`Self::handle_audio_tick`].
 	pub position_secs: f64,
 	/// Most recent error reported by the audio engine.
@@ -129,9 +144,15 @@ impl AppState {
 		let mut state = state;
 		let mut artworks = artworks;
 		state.prune_dangling_references();
-		let artworks_dirty = prune_unused_artworks(&mut artworks, &state.tracks) > 0;
+		let artworks_dirty = prune_unused_artworks(&mut artworks, state.tracks.iter().chain(&state.stream_tracks)) > 0;
 		let track_order: Vec<TrackId> = state.tracks.iter().map(|t| t.id).collect();
-		let tracks = state.tracks.into_iter().map(|t| (t.id, t)).collect();
+		let tracks: HashMap<TrackId, Track> = state.tracks.into_iter().map(|t| (t.id, t)).collect();
+		let streams = state
+			.stream_tracks
+			.into_iter()
+			.filter(|t| !tracks.contains_key(&t.id))
+			.map(|t| (t.id, t))
+			.collect();
 		let volume = if state.volume.is_finite() {
 			state.volume.clamp(0.0, 1.0)
 		} else {
@@ -141,6 +162,7 @@ impl AppState {
 		audio.send(AudioCommand::SetMuted(state.muted));
 		Self {
 			tracks,
+			streams,
 			track_order,
 			artworks,
 			playlists: PlaylistStore::from_playlists(state.playlists),
@@ -151,6 +173,7 @@ impl AppState {
 			sort_field: state.sort_field,
 			sort_order: state.sort_order,
 			is_playing: false,
+			buffering: false,
 			position_secs: 0.0,
 			last_error: None,
 			audio,
@@ -163,7 +186,25 @@ impl AppState {
 	}
 
 	/// Captures everything that should survive a restart (artwork is saved separately).
+	///
+	/// Of the [`Self::streams`], only those the queue refers to are kept.
 	pub fn to_persisted(&self) -> PersistedState {
+		let mut stream_tracks: Vec<Track> = Vec::new();
+		if !self.streams.is_empty() {
+			let mut queued = HashSet::new();
+			let mut queue = self.queue.clone();
+			queue.retain_tracks(|id| {
+				queued.insert(id);
+				true
+			});
+			stream_tracks = self
+				.streams
+				.values()
+				.filter(|t| queued.contains(&t.id))
+				.cloned()
+				.collect();
+			stream_tracks.sort_by_key(|t| (t.added_at, t.id.0));
+		}
 		PersistedState {
 			tracks: self
 				.track_order
@@ -171,6 +212,7 @@ impl AppState {
 				.filter_map(|id| self.tracks.get(id))
 				.cloned()
 				.collect(),
+			stream_tracks,
 			playlists: self.playlists.all().to_vec(),
 			queue: self.queue.clone(),
 			theme: self.theme,
@@ -208,7 +250,12 @@ impl AppState {
 	/// a different relative path) does not create a second entry.
 	pub fn import_tracks(&mut self, imported: Vec<(Track, Option<(ArtworkId, ArtworkAsset)>)>) -> ImportReport {
 		let mut known: HashSet<String> = HashSet::with_capacity(self.tracks.len() + imported.len());
-		known.extend(self.tracks.values().map(|t| path_key(&t.path).into_owned()));
+		known.extend(
+			self.tracks
+				.values()
+				.filter(|t| t.source.is_file())
+				.map(|t| path_key(&t.path).into_owned()),
+		);
 		let mut report = ImportReport::default();
 		for (mut track, artwork) in imported {
 			if needs_normalization(&track.path) {
@@ -286,15 +333,99 @@ impl AppState {
 		artist_summaries(self.tracks.values())
 	}
 
+	/// A track of the library or of the [`Self::streams`].
+	pub fn track(&self, track_id: TrackId) -> Option<&Track> {
+		self.tracks.get(&track_id).or_else(|| self.streams.get(&track_id))
+	}
+
 	/// The track that is currently loaded in the queue.
 	pub fn current_track(&self) -> Option<&Track> {
-		self.queue.current.and_then(|id| self.tracks.get(&id))
+		self.queue.current.and_then(|id| self.track(id))
 	}
 
 	/// Artwork of a track, if any.
 	pub fn artwork_for(&self, track_id: TrackId) -> Option<&ArtworkAsset> {
-		let artwork_id = self.tracks.get(&track_id)?.artwork_id.as_ref()?;
+		let artwork_id = self.track(track_id)?.artwork_id.as_ref()?;
 		self.artworks.get(artwork_id)
+	}
+
+	// ----- Streamed tracks -----
+
+	/// Ids of the library and stream tracks, by SoundCloud id.
+	fn soundcloud_ids(&self) -> HashMap<u64, TrackId> {
+		self.streams
+			.values()
+			.chain(self.tracks.values())
+			.filter_map(|t| Some((t.soundcloud_id()?, t.id)))
+			.collect()
+	}
+
+	/// Makes SoundCloud tracks playable and returns their ids, in order.
+	///
+	/// A track that is already in the library or among the [`Self::streams`] keeps its id (and,
+	/// in the library, its place); the others are added to the streams, not to the library.
+	/// Tracks that are not from SoundCloud are left out.
+	pub fn add_soundcloud_tracks(&mut self, tracks: Vec<Track>) -> Vec<TrackId> {
+		let mut known = self.soundcloud_ids();
+		tracks
+			.into_iter()
+			.filter_map(|track| {
+				let soundcloud_id = track.soundcloud_id()?;
+				Some(*known.entry(soundcloud_id).or_insert_with(|| {
+					let id = track.id;
+					self.streams.insert(id, track);
+					id
+				}))
+			})
+			.collect()
+	}
+
+	/// Adds a SoundCloud track to the library and returns its id, or `None` when it was already
+	/// there (or is not from SoundCloud). A stream track keeps its id, so the queue still finds it.
+	pub fn add_soundcloud_to_library(&mut self, track: Track) -> Option<TrackId> {
+		let soundcloud_id = track.soundcloud_id()?;
+		let mut track = match self.soundcloud_ids().get(&soundcloud_id) {
+			Some(id) if self.tracks.contains_key(id) => return None,
+			Some(id) => self.streams.remove(id)?,
+			None => track,
+		};
+		track.added_at = now_epoch_secs();
+		let id = track.id;
+		self.track_order.push(id);
+		self.tracks.insert(id, track);
+		self.library_rev = self.library_rev.wrapping_add(1);
+		Some(id)
+	}
+
+	/// Returns `true` when the SoundCloud track `soundcloud_id` is in the library.
+	pub fn has_soundcloud_track(&self, soundcloud_id: u64) -> bool {
+		self.tracks.values().any(|t| t.soundcloud_id() == Some(soundcloud_id))
+	}
+
+	/// Gives a track artwork that was downloaded after the track was added. Returns `false` when
+	/// the track is gone or already has artwork.
+	pub fn attach_artwork(&mut self, track_id: TrackId, artwork_id: ArtworkId, asset: ArtworkAsset) -> bool {
+		let in_library = self.tracks.contains_key(&track_id);
+		let Some(track) = self
+			.tracks
+			.get_mut(&track_id)
+			.or_else(|| self.streams.get_mut(&track_id))
+		else {
+			return false;
+		};
+		if track.artwork_id.is_some() {
+			return false;
+		}
+		track.artwork_id = Some(artwork_id.clone());
+		if let std::collections::hash_map::Entry::Vacant(entry) = self.artworks.entry(artwork_id) {
+			entry.insert(asset);
+			self.artworks_dirty = true;
+		}
+		if in_library {
+			// Album and artist views show the artwork.
+			self.library_rev = self.library_rev.wrapping_add(1);
+		}
+		true
 	}
 
 	// ----- Playback -----
@@ -305,18 +436,35 @@ impl AppState {
 		match self.current_track() {
 			Some(track) => {
 				let command = AudioCommand::LoadAndPlay {
-					path: track.path.clone(),
+					source: audio_source(track),
 					track_id: track.id,
 					paused,
 					start_pos: start,
 					duration: known_duration(track),
 				};
+				let streamed = !track.source.is_file();
 				self.loaded_track = Some(track.id);
+				self.buffering = streamed;
 				self.audio.send(command);
 				self.is_playing = !paused;
 				self.position_secs = start.map_or(0.0, |d| d.as_secs_f64());
+				if !streamed {
+					self.prefetch_next();
+				}
 			}
 			None => self.stop_playback(),
+		}
+	}
+
+	/// Has the engine download the next queued track ahead when it is a stream, so that it starts
+	/// at once. Streams are prefetched only once the current track no longer downloads.
+	fn prefetch_next(&self) {
+		let next = self.queue.up_next.first().or(self.queue.upcoming.first()).copied();
+		if let Some(track) = next.and_then(|id| self.track(id))
+			&& !track.source.is_file()
+			&& self.queue.current != Some(track.id)
+		{
+			self.audio.send(AudioCommand::Prefetch(audio_source(track)));
 		}
 	}
 
@@ -328,6 +476,7 @@ impl AppState {
 	fn stop_playback(&mut self) {
 		self.audio.send(AudioCommand::Stop);
 		self.loaded_track = None;
+		self.buffering = false;
 		self.is_playing = false;
 		self.position_secs = 0.0;
 	}
@@ -345,7 +494,7 @@ impl AppState {
 		let Some(selected) = list.get(start_index) else {
 			return;
 		};
-		let playable: Vec<TrackId> = list.iter().copied().filter(|id| self.tracks.contains_key(id)).collect();
+		let playable: Vec<TrackId> = list.iter().copied().filter(|&id| self.track(id).is_some()).collect();
 		let Some(start) = playable.iter().position(|id| id == selected) else {
 			return;
 		};
@@ -421,7 +570,7 @@ impl AppState {
 
 	/// Queues a track right after the current one (starts it if nothing is playing).
 	pub fn play_next(&mut self, track_id: TrackId) {
-		if self.tracks.contains_key(&track_id) && self.queue.play_next(track_id).is_some() {
+		if self.track(track_id).is_some() && self.queue.play_next(track_id).is_some() {
 			self.load_failures = 0;
 			self.start_current();
 		}
@@ -429,7 +578,7 @@ impl AppState {
 
 	/// Appends a track to the manual queue (starts it if nothing is playing).
 	pub fn add_to_queue(&mut self, track_id: TrackId) {
-		if self.tracks.contains_key(&track_id) && self.queue.add_to_queue(track_id).is_some() {
+		if self.track(track_id).is_some() && self.queue.add_to_queue(track_id).is_some() {
 			self.load_failures = 0;
 			self.start_current();
 		}
@@ -548,7 +697,8 @@ impl AppState {
 	pub fn wants_audio_tick(&self, snapshot: &AudioSnapshot) -> bool {
 		let loaded = self.loaded_track.is_some() && snapshot.current_track_id == self.loaded_track;
 		snapshot.last_error != self.last_error
-			|| (loaded && self.load_failures > 0)
+			|| (loaded && snapshot.is_buffering != self.buffering)
+			|| (loaded && !snapshot.is_buffering && self.load_failures > 0)
 			|| snapshot.finished_track_event.is_some_and(|event| {
 				event.playback_id > self.last_finished_playback_id
 					&& (event.failed || self.is_playing || Some(event.track_id) != self.loaded_track)
@@ -572,8 +722,15 @@ impl AppState {
 		self.last_error.clone_from(&snapshot.last_error);
 		if self.loaded_track.is_some() && snapshot.current_track_id == self.loaded_track {
 			self.position_secs = snapshot.position_secs;
-			// The worker only reports a track as current after loading it successfully.
-			self.load_failures = 0;
+			if self.buffering && !snapshot.is_buffering {
+				self.prefetch_next();
+			}
+			self.buffering = snapshot.is_buffering;
+			// The worker only reports a track as current after loading it successfully, but a
+			// stream may still fail while it downloads.
+			if !snapshot.is_buffering {
+				self.load_failures = 0;
+			}
 		}
 		let Some(event) = snapshot.finished_track_event else {
 			return false;
@@ -589,6 +746,7 @@ impl AppState {
 		if event.failed {
 			self.last_finished_playback_id = event.playback_id;
 			self.loaded_track = None;
+			self.buffering = false;
 			self.position_secs = 0.0;
 			if !self.is_playing {
 				return false;
@@ -597,7 +755,7 @@ impl AppState {
 			// Every track the queue can still reach may be tried once; a failure streak longer than
 			// that means the queue would only cycle through broken files.
 			let reachable = (self.queue.context.len() + self.queue.up_next.len() + 1)
-				.min(self.tracks.len())
+				.min(self.tracks.len() + self.streams.len())
 				.max(1);
 			if self.load_failures >= reachable {
 				self.stop_playback();
@@ -1197,5 +1355,167 @@ mod tests {
 			backend.take(),
 			vec![AudioCommand::SetVolume(0.25), AudioCommand::SetMuted(false)]
 		);
+	}
+
+	/// A track streamed from SoundCloud with SoundCloud's id `soundcloud_id`.
+	fn soundcloud_track(title: &str, soundcloud_id: u64) -> Track {
+		let mut t = track(title, "Uploader", title);
+		t.path = std::path::PathBuf::new();
+		t.source = TrackSource::SoundCloud {
+			id: soundcloud_id,
+			url: format!("https://soundcloud.com/uploader/{soundcloud_id}"),
+		};
+		t
+	}
+
+	#[test]
+	fn soundcloud_tracks_play_as_streams_outside_the_library() {
+		let (mut state, backend, _) = setup(1);
+		let ids = state.add_soundcloud_tracks(vec![soundcloud_track("One", 1), soundcloud_track("Two", 2)]);
+		assert_eq!(ids.len(), 2);
+		assert_eq!(state.tracks.len(), 1, "streams stay out of the library");
+		assert_eq!(state.streams.len(), 2);
+		assert_eq!(state.sorted_library().len(), 1);
+
+		state.play_tracks(&ids, 1);
+		assert_eq!(state.current_track().map(|t| t.title.as_str()), Some("Two"));
+		assert!(state.buffering, "a stream downloads first");
+		let commands = backend.take();
+		assert!(commands.iter().any(|c| matches!(
+			c,
+			AudioCommand::LoadAndPlay { source: AudioSource::SoundCloud(2), track_id, .. } if *track_id == ids[1]
+		)));
+
+		// Finding the same tracks again keeps their ids, and the queue still plays them.
+		let again = state.add_soundcloud_tracks(vec![soundcloud_track("Two", 2), soundcloud_track("Three", 3)]);
+		assert_eq!(again[0], ids[1]);
+		assert_eq!(state.streams.len(), 3);
+		state.play_next(again[1]);
+		assert_eq!(state.queue.up_next, [again[1]]);
+		assert!(
+			state.add_soundcloud_tracks(vec![track("Local", "A", "B")]).is_empty(),
+			"files are imported, not streamed"
+		);
+	}
+
+	#[test]
+	fn buffering_follows_the_engine_and_failed_downloads_count_as_failures() {
+		let (mut state, backend, _) = setup(0);
+		let ids = state.add_soundcloud_tracks(vec![soundcloud_track("One", 1), soundcloud_track("Two", 2)]);
+		state.play_tracks(&ids, 0);
+		let buffering = AudioSnapshot {
+			current_track_id: Some(ids[0]),
+			is_buffering: true,
+			..AudioSnapshot::default()
+		};
+		state.load_failures = 1;
+		assert!(
+			!state.wants_audio_tick(&buffering),
+			"nothing changes while it downloads"
+		);
+		backend.take();
+		state.handle_audio_tick(&buffering);
+		assert!(state.buffering);
+		assert_eq!(state.load_failures, 1, "a stream may still fail while it downloads");
+		assert!(
+			backend.take().is_empty(),
+			"the next stream waits for the current download"
+		);
+
+		let ready = AudioSnapshot {
+			is_buffering: false,
+			..buffering.clone()
+		};
+		assert!(state.wants_audio_tick(&ready));
+		state.handle_audio_tick(&ready);
+		assert!(!state.buffering);
+		assert_eq!(state.load_failures, 0);
+		assert_eq!(
+			backend.take(),
+			[AudioCommand::Prefetch(AudioSource::SoundCloud(2))],
+			"then the next stream is downloaded ahead"
+		);
+
+		state.handle_audio_tick(&buffering);
+		assert!(failed(&mut state, ids[0], 1));
+		assert_eq!(state.queue.current, Some(ids[1]), "a failed download skips ahead");
+		assert!(state.buffering, "the next stream downloads");
+	}
+
+	#[test]
+	fn a_stream_after_a_file_is_downloaded_ahead_at_once() {
+		let (mut state, backend, files) = setup(1);
+		let streams = state.add_soundcloud_tracks(vec![soundcloud_track("Next", 5)]);
+		state.play_tracks(&[files[0], streams[0]], 0);
+		let commands = backend.take();
+		assert!(commands.iter().any(loaded(files[0])));
+		assert_eq!(
+			commands.last(),
+			Some(&AudioCommand::Prefetch(AudioSource::SoundCloud(5)))
+		);
+
+		state.play_tracks(&[streams[0], files[0]], 1);
+		assert!(
+			!backend.take().iter().any(|c| matches!(c, AudioCommand::Prefetch(_))),
+			"the stream played before is not prefetched"
+		);
+	}
+
+	#[test]
+	fn soundcloud_tracks_join_the_library_with_their_queue_id() {
+		let (mut state, _backend, _) = setup(0);
+		let ids = state.add_soundcloud_tracks(vec![soundcloud_track("One", 1)]);
+		state.play_tracks(&ids, 0);
+		let rev = state.library_rev();
+
+		let added = state.add_soundcloud_to_library(soundcloud_track("One", 1));
+		assert_eq!(added, Some(ids[0]), "the stream moves into the library");
+		assert!(state.streams.is_empty());
+		assert_eq!(state.track_order, ids);
+		assert!(state.has_soundcloud_track(1));
+		assert_ne!(state.library_rev(), rev);
+		assert_eq!(state.current_track().map(|t| t.id), Some(ids[0]));
+
+		assert_eq!(state.add_soundcloud_to_library(soundcloud_track("One again", 1)), None);
+		let fresh = state.add_soundcloud_to_library(soundcloud_track("Two", 2)).unwrap();
+		assert_eq!(state.add_soundcloud_tracks(vec![soundcloud_track("Two", 2)]), [fresh]);
+		assert!(state.add_soundcloud_to_library(track("Local", "A", "B")).is_none());
+	}
+
+	#[test]
+	fn downloaded_artwork_is_attached_once() {
+		let (mut state, _backend, _) = setup(0);
+		let ids = state.add_soundcloud_tracks(vec![soundcloud_track("One", 1)]);
+		state.take_artworks_dirty();
+		let asset = ArtworkAsset {
+			data_uri: "data:".into(),
+			accent_rgb: [1, 2, 3],
+		};
+		assert!(state.attach_artwork(ids[0], ArtworkId("a".into()), asset.clone()));
+		assert!(state.take_artworks_dirty());
+		assert_eq!(state.artwork_for(ids[0]), Some(&asset));
+		assert!(!state.attach_artwork(ids[0], ArtworkId("b".into()), asset.clone()));
+		assert!(!state.attach_artwork(TrackId::random(), ArtworkId("c".into()), asset));
+	}
+
+	#[test]
+	fn queued_streams_survive_a_restart() {
+		let (mut state, _backend, library) = setup(1);
+		let streams =
+			state.add_soundcloud_tracks(vec![soundcloud_track("Queued", 1), soundcloud_track("Forgotten", 2)]);
+		state.play_tracks(&library, 0);
+		state.add_to_queue(streams[0]);
+
+		let persisted = state.to_persisted();
+		assert_eq!(
+			persisted.stream_tracks.len(),
+			1,
+			"only streams the queue refers to are saved"
+		);
+		assert_eq!(persisted.stream_tracks[0].id, streams[0]);
+		let restored = AppState::from_persisted(persisted.clone(), HashMap::new(), Arc::new(NullAudioBackend));
+		assert_eq!(restored.queue.up_next, [streams[0]]);
+		assert_eq!(restored.track(streams[0]).map(|t| t.title.as_str()), Some("Queued"));
+		assert_eq!(restored.to_persisted(), persisted);
 	}
 }

@@ -20,6 +20,7 @@ use super::now_playing::NowPlaying;
 use super::player_bar::PlayerBar;
 use super::queue_drawer::QueueDrawer;
 use super::sidebar::Sidebar;
+use super::soundcloud::SoundCloudSearch;
 use super::widgets::TrackRows;
 use super::window_background;
 use crate::audio::metadata::FALLBACK_ACCENT_RGB;
@@ -27,6 +28,7 @@ use crate::audio::{AudioBackend, AudioEngine, read_track_metadata, scan_paths};
 use crate::domain::{
 	AlbumSummary, ArtistImage, ArtistSummary, ArtworkAsset, ArtworkId, PlaylistId, ThemeMode, TrackId, sorted_tracks,
 };
+use crate::online::SoundCloudStreams;
 use crate::state::AppState;
 use crate::storage::{
 	PersistedState, StoragePaths, load_artist_images_from, load_artworks_from, load_state_from,
@@ -68,6 +70,8 @@ pub enum Route {
 	/// Artist identified by [`crate::domain::artist_key`].
 	ArtistDetail(String),
 	PlaylistDetail(PlaylistId),
+	/// Search and play tracks on SoundCloud.
+	SoundCloud,
 }
 
 /// Dialog shown above the whole window.
@@ -239,6 +243,8 @@ pub struct Ctx {
 	pub artist_images: Signal<HashMap<String, ArtistImage>>,
 	/// Set when `artist_images` changed since it was last handed to the saver.
 	artist_images_dirty: CopyValue<bool>,
+	/// The SoundCloud page: the last search and its results, kept while other pages are shown.
+	pub soundcloud: Signal<SoundCloudSearch>,
 	/// Volume applied by a keyboard shortcut but not stored in the state yet.
 	pub pending_volume: Signal<Option<f32>>,
 	/// Identifies the latest scheduled volume commit; older ones are skipped.
@@ -308,7 +314,7 @@ impl Ctx {
 	/// The task outlives the component that started it, unlike `spawn`. Unlike `spawn_forever`,
 	/// which runs the task in the root scope above `App`, it never uses the context's values
 	/// outside the scope that owns them.
-	fn spawn_in_app(fut: impl Future<Output = ()> + 'static) {
+	pub(super) fn spawn_in_app(fut: impl Future<Output = ()> + 'static) {
 		dioxus::core::Runtime::current().spawn(ScopeId::APP, fut);
 	}
 
@@ -980,6 +986,7 @@ fn create_ctx(engine: AudioEngine) -> (Ctx, Option<StoragePaths>, Vec<String>) {
 		artists,
 		artist_images: Signal::new(artist_images),
 		artist_images_dirty: CopyValue::new(artist_images_dirty),
+		soundcloud: Signal::new(SoundCloudSearch::default()),
 		pending_volume: Signal::new(None),
 		volume_seq: CopyValue::new(0),
 		saver: CopyValue::new(None),
@@ -1110,7 +1117,11 @@ fn native_theme(mode: ThemeMode) -> Theme {
 /// Root component.
 #[component]
 pub fn App() -> Element {
-	let engine = use_hook(AudioEngine::new);
+	let engine = use_hook(|| {
+		// Streamed tracks are downloaded to the cache folder, or to a temporary one without it.
+		let cache = StoragePaths::default_cache_dir().unwrap_or_else(std::env::temp_dir);
+		AudioEngine::with_streams(Arc::new(SoundCloudStreams::new(cache.join("soundcloud"))))
+	});
 	let ctx = use_hook(|| {
 		let (ctx, paths, warnings) = create_ctx(engine.clone());
 		if let Some(paths) = paths {

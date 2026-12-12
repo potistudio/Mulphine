@@ -15,7 +15,7 @@ use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey, Tag};
 use walkdir::WalkDir;
 
-use crate::domain::{ArtworkAsset, ArtworkId, Track, TrackId, now_epoch_secs, sanitize_duration_secs};
+use crate::domain::{ArtworkAsset, ArtworkId, Track, TrackId, TrackSource, now_epoch_secs, sanitize_duration_secs};
 
 /// File extensions (lowercase, without the dot) that can be imported.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "ogg", "m4a", "aac", "aiff", "aif"];
@@ -189,6 +189,7 @@ pub fn read_track_metadata(path: &Path) -> Result<(Track, Option<(ArtworkId, Art
 		duration_secs: sanitize_duration_secs(duration_secs),
 		artwork_id: artwork.as_ref().map(|(id, _)| id.clone()),
 		added_at: now_epoch_secs(),
+		source: TrackSource::File,
 	};
 	Ok((track, artwork))
 }
