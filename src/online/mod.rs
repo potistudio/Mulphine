@@ -5,19 +5,22 @@
 //! this computer. Lookups block, so callers run them on a blocking thread; [`pending_lookups`]
 //! tells which artists need one, and callers store the results.
 //!
-//! [`SoundCloudCatalog`] searches SoundCloud for the terms the user enters, and
+//! [`SoundCloudCatalog`] searches SoundCloud for the terms the user enters,
+//! [`SoundCloudAccountCache`] keeps the likes and playlists of accounts between runs, and
 //! [`SoundCloudStreams`] downloads the tracks the user plays.
 
 mod client;
 mod deezer;
 mod soundcloud;
 mod soundcloud_api;
+mod soundcloud_cache;
 mod soundcloud_catalog;
 mod soundcloud_stream;
 
 use std::collections::{HashMap, HashSet};
 
 pub use client::{ArtistImageClient, Lookup, LookupError};
+pub use soundcloud_cache::{CachedAccount, SoundCloudAccountCache};
 pub use soundcloud_catalog::{
 	AccountPlaylists, Opened, SoundCloudCatalog, SoundCloudPlaylist, SoundCloudTrack, is_soundcloud_url,
 };

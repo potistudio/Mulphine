@@ -6,8 +6,8 @@
 
 use std::collections::HashMap;
 
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use super::client::{Http, LookupError};
 use super::soundcloud_api::{self, API_BASE, Collection, MAX_RESPONSE_BYTES};
@@ -26,7 +26,7 @@ const MAX_ARTWORK_BYTES: u64 = 8 * 1024 * 1024;
 const PAGE_LIMIT: &str = "50";
 
 /// A track found on SoundCloud.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SoundCloudTrack {
 	/// SoundCloud's numeric id of the track.
 	pub id: u64,
@@ -86,7 +86,7 @@ impl SoundCloudTrack {
 }
 
 /// A playlist or album on SoundCloud.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SoundCloudPlaylist {
 	/// SoundCloud's numeric id of the playlist.
 	pub id: u64,
@@ -110,7 +110,7 @@ impl SoundCloudPlaylist {
 }
 
 /// The public playlists of an account.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AccountPlaylists {
 	/// Playlists and albums the account made, the most recent first.
 	pub own: Vec<SoundCloudPlaylist>,
