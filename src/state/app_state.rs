@@ -88,8 +88,10 @@ pub struct AppState {
 	pub muted: bool,
 	pub sort_field: SortField,
 	pub sort_order: SortOrder,
-	/// The SoundCloud account whose likes and playlists are shown.
-	pub soundcloud_account: Option<SoundCloudAccount>,
+	/// SoundCloud accounts whose likes and playlists can be shown, in the order they were added.
+	pub soundcloud_accounts: Vec<SoundCloudAccount>,
+	/// SoundCloud's id of the account shown; see [`Self::soundcloud_account`].
+	soundcloud_selected: Option<u64>,
 	/// Whether the user expects audio to be playing (the play/pause button state).
 	pub is_playing: bool,
 	/// The loaded track is a stream that is still being downloaded.
@@ -174,7 +176,12 @@ impl AppState {
 			muted: state.muted,
 			sort_field: state.sort_field,
 			sort_order: state.sort_order,
-			soundcloud_account: state.soundcloud_account,
+			soundcloud_accounts: if state.soundcloud_accounts.is_empty() {
+				state.soundcloud_account.into_iter().collect()
+			} else {
+				state.soundcloud_accounts
+			},
+			soundcloud_selected: state.soundcloud_selected,
 			is_playing: false,
 			buffering: false,
 			position_secs: 0.0,
@@ -223,7 +230,8 @@ impl AppState {
 			muted: self.muted,
 			sort_field: self.sort_field,
 			sort_order: self.sort_order,
-			soundcloud_account: self.soundcloud_account.clone(),
+			soundcloud_accounts: self.soundcloud_accounts.clone(),
+			soundcloud_selected: self.soundcloud_selected,
 			..PersistedState::default()
 		}
 	}
@@ -707,9 +715,49 @@ impl AppState {
 		self.theme = mode;
 	}
 
-	/// Chooses the SoundCloud account whose likes and playlists are shown, or none.
-	pub fn set_soundcloud_account(&mut self, account: Option<SoundCloudAccount>) {
-		self.soundcloud_account = account;
+	/// The SoundCloud account whose likes and playlists are shown: the selected one, or else the
+	/// first.
+	pub fn soundcloud_account(&self) -> Option<&SoundCloudAccount> {
+		let selected = self.soundcloud_selected;
+		self.soundcloud_accounts
+			.iter()
+			.find(|a| Some(a.id) == selected)
+			.or_else(|| self.soundcloud_accounts.first())
+	}
+
+	/// Adds `account` and shows it. An account added before keeps its place and gets the fresh
+	/// name and picture.
+	pub fn add_soundcloud_account(&mut self, account: SoundCloudAccount) {
+		self.soundcloud_selected = Some(account.id);
+		match self.soundcloud_accounts.iter_mut().find(|a| a.id == account.id) {
+			Some(known) => *known = account,
+			None => self.soundcloud_accounts.push(account),
+		}
+	}
+
+	/// Shows the added account `id`. Returns `false` when there is no such account.
+	pub fn select_soundcloud_account(&mut self, id: u64) -> bool {
+		let known = self.soundcloud_accounts.iter().any(|a| a.id == id);
+		if known {
+			self.soundcloud_selected = Some(id);
+		}
+		known
+	}
+
+	/// Removes the account `id`. When it was shown, the next one (or else the previous one) is shown.
+	pub fn remove_soundcloud_account(&mut self, id: u64) {
+		let Some(index) = self.soundcloud_accounts.iter().position(|a| a.id == id) else {
+			return;
+		};
+		let shown = self.soundcloud_account().is_some_and(|a| a.id == id);
+		self.soundcloud_accounts.remove(index);
+		if shown {
+			let next = self
+				.soundcloud_accounts
+				.get(index)
+				.or_else(|| self.soundcloud_accounts.last());
+			self.soundcloud_selected = next.map(|a| a.id);
+		}
 	}
 
 	/// Switches between light and dark and returns the new mode.
@@ -1370,25 +1418,83 @@ mod tests {
 		state.set_sort(SortField::Title);
 		state.set_sort(SortField::Title);
 		state.playlists.create("Saved", "").unwrap();
-		let account = SoundCloudAccount {
-			id: 183,
-			username: "Forss".to_owned(),
-			url: "https://soundcloud.com/forss".to_owned(),
-			avatar_url: None,
-		};
-		state.set_soundcloud_account(Some(account.clone()));
+		let account = soundcloud_account(183, "Forss");
+		state.add_soundcloud_account(soundcloud_account(7, "Other"));
+		state.add_soundcloud_account(account.clone());
 
 		let persisted = state.to_persisted();
 		let backend = Arc::new(RecordingBackend::default());
 		let restored = AppState::from_persisted(persisted.clone(), HashMap::new(), backend.clone());
 		assert_eq!(restored.to_persisted(), persisted);
-		assert_eq!(restored.soundcloud_account, Some(account));
+		assert_eq!(restored.soundcloud_account(), Some(&account));
+		assert_eq!(restored.soundcloud_accounts.len(), 2);
 		assert_eq!(restored.track_order, ids);
 		assert_eq!(restored.sort_order, SortOrder::Desc);
 		assert!(!restored.is_playing);
 		assert_eq!(
 			backend.take(),
 			vec![AudioCommand::SetVolume(0.25), AudioCommand::SetMuted(false)]
+		);
+	}
+
+	fn soundcloud_account(id: u64, username: &str) -> SoundCloudAccount {
+		SoundCloudAccount {
+			id,
+			username: username.to_owned(),
+			url: format!("https://soundcloud.com/{username}"),
+			avatar_url: None,
+		}
+	}
+
+	#[test]
+	fn soundcloud_accounts_are_added_switched_and_removed() {
+		let mut state = AppState::headless();
+		assert_eq!(state.soundcloud_account(), None);
+		state.add_soundcloud_account(soundcloud_account(1, "a"));
+		state.add_soundcloud_account(soundcloud_account(2, "b"));
+		state.add_soundcloud_account(soundcloud_account(3, "c"));
+		assert_eq!(
+			state.soundcloud_account().map(|a| a.id),
+			Some(3),
+			"the added account is shown"
+		);
+
+		state.add_soundcloud_account(soundcloud_account(1, "renamed"));
+		let names: Vec<&str> = state.soundcloud_accounts.iter().map(|a| a.username.as_str()).collect();
+		assert_eq!(names, ["renamed", "b", "c"], "adding again refreshes it in place");
+		assert_eq!(state.soundcloud_account().map(|a| a.id), Some(1));
+
+		assert!(state.select_soundcloud_account(2));
+		assert!(!state.select_soundcloud_account(99));
+		assert_eq!(state.soundcloud_account().map(|a| a.id), Some(2));
+		state.remove_soundcloud_account(1);
+		assert_eq!(
+			state.soundcloud_account().map(|a| a.id),
+			Some(2),
+			"removing another keeps the shown one"
+		);
+		state.remove_soundcloud_account(2);
+		assert_eq!(
+			state.soundcloud_account().map(|a| a.id),
+			Some(3),
+			"the next one is shown"
+		);
+		state.remove_soundcloud_account(3);
+		assert_eq!(state.soundcloud_account(), None);
+	}
+
+	#[test]
+	fn the_single_account_of_earlier_builds_is_carried_over() {
+		let persisted: PersistedState = serde_json::from_str(
+			r#"{"schema_version":1,"soundcloud_account":{"id":183,"username":"Forss","url":"https://soundcloud.com/forss"}}"#,
+		)
+		.unwrap();
+		let state = AppState::from_persisted(persisted, HashMap::new(), Arc::new(NullAudioBackend));
+		assert_eq!(state.soundcloud_account().map(|a| a.id), Some(183));
+		let saved = serde_json::to_string(&state.to_persisted()).unwrap();
+		assert!(
+			saved.contains("\"soundcloud_accounts\"") && !saved.contains("\"soundcloud_account\""),
+			"{saved}"
 		);
 	}
 

@@ -55,8 +55,14 @@ pub struct PersistedState {
 	pub muted: bool,
 	pub sort_field: SortField,
 	pub sort_order: SortOrder,
-	/// The SoundCloud account whose likes and playlists are shown.
+	/// SoundCloud accounts whose likes and playlists can be shown, in the order they were added.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub soundcloud_accounts: Vec<SoundCloudAccount>,
+	/// SoundCloud's id of the account shown, one of `soundcloud_accounts`.
 	#[serde(skip_serializing_if = "Option::is_none")]
+	pub soundcloud_selected: Option<u64>,
+	/// The only account of earlier builds, read to carry it over and never written.
+	#[serde(skip_serializing)]
 	pub soundcloud_account: Option<SoundCloudAccount>,
 }
 
@@ -73,6 +79,8 @@ impl Default for PersistedState {
 			muted: false,
 			sort_field: SortField::default(),
 			sort_order: SortOrder::default(),
+			soundcloud_accounts: Vec::new(),
+			soundcloud_selected: None,
 			soundcloud_account: None,
 		}
 	}

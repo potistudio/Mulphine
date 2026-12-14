@@ -34,6 +34,8 @@ pub struct SoundCloudView {
 	pub results: Remote<Rc<Vec<SoundCloudTrack>>>,
 	/// The lookup of a profile address typed on the likes or playlists tab.
 	pub account_lookup: Remote<()>,
+	/// The form that adds an account is shown, although an account is there already.
+	pub adding_account: bool,
 	/// Tracks the chosen account liked: ready with the first page, then growing.
 	pub likes: Remote<Rc<Vec<SoundCloudTrack>>>,
 	/// More pages of likes are on their way.
@@ -59,6 +61,7 @@ impl SoundCloudView {
 		self.likes_seq = 0;
 		self.playlists = Remote::Idle;
 		self.account_lookup = Remote::Idle;
+		self.adding_account = false;
 	}
 }
 
@@ -195,7 +198,7 @@ impl Ctx {
 			view.write().tab = tab;
 		}
 		let view = view.peek();
-		let has_account = self.state.peek().soundcloud_account.is_some();
+		let has_account = self.state.peek().soundcloud_account().is_some();
 		match tab {
 			SoundCloudTab::Likes if has_account && matches!(view.likes, Remote::Idle) => {
 				drop(view);
@@ -238,31 +241,55 @@ impl Ctx {
 		);
 	}
 
-	/// Remembers `account` as the one whose likes and playlists are shown, and shows `tab`.
+	/// Adds `account` (or refreshes it, when it was added before) and shows it on `tab`.
 	fn choose_soundcloud_account(self, account: SoundCloudAccount, tab: SoundCloudTab) {
 		let name = account.username.clone();
-		self.update(|s| s.set_soundcloud_account(Some(account)));
-		{
-			let mut view = self.soundcloud;
-			let mut view = view.write();
-			view.reset_account();
-		}
-		self.show_soundcloud_tab(tab);
+		self.update(|s| s.add_soundcloud_account(account));
+		self.reset_soundcloud_account(tab);
 		self.toast(ToastKind::Info, format!("{name} のいいねとプレイリストを表示します"));
 	}
 
-	/// Forgets the chosen SoundCloud account.
-	pub fn forget_soundcloud_account(self) {
-		self.update(|s| s.set_soundcloud_account(None));
+	/// Shows the added SoundCloud account `id`.
+	pub fn select_soundcloud_account(self, id: u64) {
+		let shown = self.state.peek().soundcloud_account().map(|a| a.id);
+		if shown == Some(id) {
+			self.show_adding_soundcloud_account(false);
+			return;
+		}
+		if self.update(|s| s.select_soundcloud_account(id)) {
+			let tab = self.soundcloud.peek().tab;
+			self.reset_soundcloud_account(tab);
+		}
+	}
+
+	/// Removes the SoundCloud account `id`, showing another one when it was shown.
+	pub fn remove_soundcloud_account(self, id: u64) {
+		self.update(|s| s.remove_soundcloud_account(id));
+		let tab = self.soundcloud.peek().tab;
+		self.reset_soundcloud_account(tab);
+	}
+
+	/// Shows or hides the form that adds a SoundCloud account.
+	pub fn show_adding_soundcloud_account(self, adding: bool) {
 		let mut view = self.soundcloud;
 		let mut view = view.write();
-		view.reset_account();
+		view.adding_account = adding;
+		view.account_lookup = Remote::Idle;
+	}
+
+	/// Drops what was loaded for the previous account and loads `tab` for the shown one.
+	fn reset_soundcloud_account(self, tab: SoundCloudTab) {
+		{
+			let mut view = self.soundcloud;
+			view.write().reset_account();
+		}
+		self.show_soundcloud_tab(tab);
 	}
 
 	/// Loads the tracks the chosen account liked. They are shown from the first page on, and the
 	/// later pages are added as they arrive.
 	pub fn load_soundcloud_likes(self) {
-		let Some(account) = self.state.peek().soundcloud_account.clone() else {
+		let Some(account) = self.state.peek().soundcloud_account().cloned() else {
 			return;
 		};
 		let mut view = self.soundcloud;
@@ -309,7 +336,7 @@ impl Ctx {
 
 	/// Loads the playlists the chosen account made or liked.
 	pub fn load_soundcloud_playlists(self) {
-		let Some(account) = self.state.peek().soundcloud_account.clone() else {
+		let Some(account) = self.state.peek().soundcloud_account().cloned() else {
 			return;
 		};
 		self.load_soundcloud(
@@ -615,7 +642,7 @@ fn SearchTab() -> Element {
 /// The chosen account, as `use_memo` so that only a change of it re-renders.
 fn use_account() -> Memo<Option<SoundCloudAccount>> {
 	let ctx = use_ctx();
-	use_memo(move || ctx.state.read().soundcloud_account.clone())
+	use_memo(move || ctx.state.read().soundcloud_account().cloned())
 }
 
 /// The tracks the chosen account liked.
@@ -624,9 +651,14 @@ fn LikesTab() -> Element {
 	let ctx = use_ctx();
 	let Some(account) = use_account()() else {
 		return rsx! {
-			AccountForm {}
+			AccountForm { cancellable: false }
 		};
 	};
+	if ctx.soundcloud.read().adding_account {
+		return rsx! {
+			AccountForm { cancellable: true }
+		};
+	}
 	let (likes, more, error) = {
 		let view = ctx.soundcloud.read();
 		(view.likes.clone(), view.likes_more, view.likes_error.clone())
@@ -691,9 +723,14 @@ fn PlaylistsTab() -> Element {
 	let ctx = use_ctx();
 	let Some(account) = use_account()() else {
 		return rsx! {
-			AccountForm {}
+			AccountForm { cancellable: false }
 		};
 	};
+	if ctx.soundcloud.read().adding_account {
+		return rsx! {
+			AccountForm { cancellable: true }
+		};
+	}
 	let playlists = ctx.soundcloud.read().playlists.clone();
 	rsx! {
 		AccountBar {
@@ -741,9 +778,10 @@ fn PlaylistsTab() -> Element {
 	}
 }
 
-/// Asks for the profile address of the account to show.
+/// Asks for the profile address of an account to add. `cancellable` when accounts were added
+/// before, so the form can be closed again.
 #[component]
-fn AccountForm() -> Element {
+fn AccountForm(cancellable: bool) -> Element {
 	let ctx = use_ctx();
 	let mut input = use_signal(String::new);
 	let lookup = ctx.soundcloud.read().account_lookup.clone();
@@ -751,9 +789,12 @@ fn AccountForm() -> Element {
 	let text = input();
 	let submit = move || ctx.find_soundcloud_account(input.peek().clone());
 	rsx! {
+		if cancellable {
+			AccountSwitcher { shown: None, adding: true }
+		}
 		div { class: "empty-state compact soundcloud-account-form",
 			div { class: "empty-icon", {icons::artist()} }
-			h2 { "SoundCloud のアカウントを表示" }
+			h2 { "SoundCloud のアカウントを追加" }
 			p {
 				"プロフィールの URL を入力すると、そのアカウントが公開しているいいねとプレイリストを表示します。ログインは不要です。"
 			}
@@ -782,7 +823,14 @@ fn AccountForm() -> Element {
 					if busy {
 						span { class: "spinner" }
 					}
-					span { "表示" }
+					span { "追加" }
+				}
+				if cancellable {
+					button {
+						class: "button secondary",
+						onclick: move |_| ctx.show_adding_soundcloud_account(false),
+						"キャンセル"
+					}
 				}
 			}
 			if let Remote::Failed(message) = lookup {
@@ -792,19 +840,59 @@ fn AccountForm() -> Element {
 	}
 }
 
-/// The chosen account, with buttons to reload or change it.
+/// Picture of a SoundCloud account, or a placeholder.
+#[component]
+fn Avatar(url: Option<String>, class: String) -> Element {
+	rsx! {
+		div { class: "artwork round {class}",
+			if let Some(url) = url {
+				img { src: "{url}", alt: "", draggable: "false" }
+			} else {
+				div { class: "artwork-placeholder", {icons::artist()} }
+			}
+		}
+	}
+}
+
+/// The added accounts to switch between, and a button that adds one.
+#[component]
+fn AccountSwitcher(shown: Option<u64>, adding: bool) -> Element {
+	let ctx = use_ctx();
+	let accounts = use_memo(move || ctx.state.read().soundcloud_accounts.clone());
+	rsx! {
+		div { class: "soundcloud-accounts", role: "tablist", "aria-label": "SoundCloud のアカウント",
+			for account in accounts.read().iter().cloned() {
+				button {
+					key: "{account.id}",
+					class: if !adding && shown == Some(account.id) { "soundcloud-account-chip active" } else { "soundcloud-account-chip" },
+					role: "tab",
+					"aria-selected": !adding && shown == Some(account.id),
+					title: "{account.url}",
+					onclick: move |_| ctx.select_soundcloud_account(account.id),
+					Avatar { url: account.avatar_url.clone(), class: "tiny-avatar" }
+					span { class: "ellipsis", "{account.username}" }
+				}
+			}
+			button {
+				class: if adding { "soundcloud-account-chip add active" } else { "soundcloud-account-chip add" },
+				"aria-pressed": adding,
+				onclick: move |_| ctx.show_adding_soundcloud_account(true),
+				{icons::plus()}
+				span { "アカウントを追加" }
+			}
+		}
+	}
+}
+
+/// The shown account, with buttons to reload what is shown or remove the account.
 #[component]
 fn AccountBar(account: SoundCloudAccount, loading: bool, on_reload: EventHandler<()>) -> Element {
 	let ctx = use_ctx();
+	let id = account.id;
 	rsx! {
+		AccountSwitcher { shown: Some(id), adding: false }
 		div { class: "soundcloud-account",
-			div { class: "artwork round soundcloud-avatar",
-				if let Some(url) = &account.avatar_url {
-					img { src: "{url}", alt: "", draggable: "false" }
-				} else {
-					div { class: "artwork-placeholder", {icons::artist()} }
-				}
-			}
+			Avatar { url: account.avatar_url.clone(), class: "soundcloud-avatar" }
 			div { class: "soundcloud-account-text",
 				span { class: "soundcloud-account-name ellipsis", "{account.username}" }
 				span { class: "soundcloud-account-url ellipsis", "{account.url}" }
@@ -817,8 +905,10 @@ fn AccountBar(account: SoundCloudAccount, loading: bool, on_reload: EventHandler
 			}
 			button {
 				class: "button secondary",
-				onclick: move |_| ctx.forget_soundcloud_account(),
-				"アカウントを変更"
+				title: "一覧から削除します。いいねやプレイリストは SoundCloud 上で変わりません",
+				onclick: move |_| ctx.remove_soundcloud_account(id),
+				{icons::trash()}
+				span { "削除" }
 			}
 		}
 	}

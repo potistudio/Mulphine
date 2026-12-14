@@ -1420,6 +1420,61 @@ p {
 	padding-top: 14px;
 }
 
+/* The added accounts, to switch between. */
+.soundcloud-accounts {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	padding-top: 12px;
+}
+
+.soundcloud-account-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	max-width: 220px;
+	height: 30px;
+	padding: 0 12px 0 4px;
+	border: none;
+	border-radius: 15px;
+	background: var(--fill);
+	color: var(--text);
+	font: inherit;
+	font-size: 13px;
+	cursor: pointer;
+	transition: background-color 160ms var(--ease), color 160ms var(--ease);
+}
+
+.soundcloud-account-chip:hover {
+	background: var(--fill-strong);
+}
+
+.soundcloud-account-chip.active {
+	background: var(--accent-fill);
+	color: var(--on-accent);
+}
+
+.soundcloud-account-chip.add {
+	padding-left: 10px;
+	color: var(--text-secondary);
+}
+
+.soundcloud-account-chip.add.active {
+	color: var(--on-accent);
+}
+
+.soundcloud-account-chip svg {
+	width: 14px;
+	height: 14px;
+	flex: none;
+}
+
+.artwork.tiny-avatar {
+	width: 22px;
+	height: 22px;
+	flex: none;
+}
+
 /* The account whose likes and playlists are shown. */
 .soundcloud-account {
 	display: flex;
