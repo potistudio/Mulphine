@@ -20,7 +20,7 @@ use super::now_playing::NowPlaying;
 use super::player_bar::PlayerBar;
 use super::queue_drawer::QueueDrawer;
 use super::sidebar::Sidebar;
-use super::soundcloud::SoundCloudSearch;
+use super::soundcloud::SoundCloudView;
 use super::widgets::TrackRows;
 use super::window_background;
 use crate::audio::metadata::FALLBACK_ACCENT_RGB;
@@ -72,6 +72,8 @@ pub enum Route {
 	PlaylistDetail(PlaylistId),
 	/// Search and play tracks on SoundCloud.
 	SoundCloud,
+	/// A SoundCloud playlist, by SoundCloud's id.
+	SoundCloudPlaylist(u64),
 }
 
 /// Dialog shown above the whole window.
@@ -244,7 +246,7 @@ pub struct Ctx {
 	/// Set when `artist_images` changed since it was last handed to the saver.
 	artist_images_dirty: CopyValue<bool>,
 	/// The SoundCloud page: the last search and its results, kept while other pages are shown.
-	pub soundcloud: Signal<SoundCloudSearch>,
+	pub soundcloud: Signal<SoundCloudView>,
 	/// Volume applied by a keyboard shortcut but not stored in the state yet.
 	pub pending_volume: Signal<Option<f32>>,
 	/// Identifies the latest scheduled volume commit; older ones are skipped.
@@ -986,7 +988,7 @@ fn create_ctx(engine: AudioEngine) -> (Ctx, Option<StoragePaths>, Vec<String>) {
 		artists,
 		artist_images: Signal::new(artist_images),
 		artist_images_dirty: CopyValue::new(artist_images_dirty),
-		soundcloud: Signal::new(SoundCloudSearch::default()),
+		soundcloud: Signal::new(SoundCloudView::default()),
 		pending_volume: Signal::new(None),
 		volume_seq: CopyValue::new(0),
 		saver: CopyValue::new(None),

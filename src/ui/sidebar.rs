@@ -28,6 +28,7 @@ pub fn Sidebar() -> Element {
 			&& match (target, &route) {
 				(Route::Albums, Route::Albums | Route::AlbumDetail(_)) => true,
 				(Route::Artists, Route::Artists | Route::ArtistDetail(_)) => true,
+				(Route::SoundCloud, Route::SoundCloud | Route::SoundCloudPlaylist(_)) => true,
 				(a, b) => a == b,
 			}
 	};

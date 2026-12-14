@@ -13,8 +13,8 @@ use std::time::Duration;
 use crate::audio::{AudioBackend, AudioCommand, AudioSnapshot, AudioSource, NullAudioBackend, normalize_path};
 use crate::domain::{
 	AlbumSummary, ArtistSummary, ArtworkAsset, ArtworkId, PlaybackQueue, PlaylistStore, PreviousAction, RepeatMode,
-	SortField, SortOrder, ThemeMode, Track, TrackId, TrackSource, album_summaries, artist_summaries, now_epoch_secs,
-	sorted_tracks,
+	SortField, SortOrder, SoundCloudAccount, ThemeMode, Track, TrackId, TrackSource, album_summaries, artist_summaries,
+	now_epoch_secs, sorted_tracks,
 };
 use crate::storage::{PersistedState, prune_unused_artworks};
 
@@ -88,6 +88,8 @@ pub struct AppState {
 	pub muted: bool,
 	pub sort_field: SortField,
 	pub sort_order: SortOrder,
+	/// The SoundCloud account whose likes and playlists are shown.
+	pub soundcloud_account: Option<SoundCloudAccount>,
 	/// Whether the user expects audio to be playing (the play/pause button state).
 	pub is_playing: bool,
 	/// The loaded track is a stream that is still being downloaded.
@@ -172,6 +174,7 @@ impl AppState {
 			muted: state.muted,
 			sort_field: state.sort_field,
 			sort_order: state.sort_order,
+			soundcloud_account: state.soundcloud_account,
 			is_playing: false,
 			buffering: false,
 			position_secs: 0.0,
@@ -220,6 +223,7 @@ impl AppState {
 			muted: self.muted,
 			sort_field: self.sort_field,
 			sort_order: self.sort_order,
+			soundcloud_account: self.soundcloud_account.clone(),
 			..PersistedState::default()
 		}
 	}
@@ -683,6 +687,11 @@ impl AppState {
 	/// Sets the color scheme.
 	pub fn set_theme(&mut self, mode: ThemeMode) {
 		self.theme = mode;
+	}
+
+	/// Chooses the SoundCloud account whose likes and playlists are shown, or none.
+	pub fn set_soundcloud_account(&mut self, account: Option<SoundCloudAccount>) {
+		self.soundcloud_account = account;
 	}
 
 	/// Switches between light and dark and returns the new mode.
@@ -1343,11 +1352,19 @@ mod tests {
 		state.set_sort(SortField::Title);
 		state.set_sort(SortField::Title);
 		state.playlists.create("Saved", "").unwrap();
+		let account = SoundCloudAccount {
+			id: 183,
+			username: "Forss".to_owned(),
+			url: "https://soundcloud.com/forss".to_owned(),
+			avatar_url: None,
+		};
+		state.set_soundcloud_account(Some(account.clone()));
 
 		let persisted = state.to_persisted();
 		let backend = Arc::new(RecordingBackend::default());
 		let restored = AppState::from_persisted(persisted.clone(), HashMap::new(), backend.clone());
 		assert_eq!(restored.to_persisted(), persisted);
+		assert_eq!(restored.soundcloud_account, Some(account));
 		assert_eq!(restored.track_order, ids);
 		assert_eq!(restored.sort_order, SortOrder::Desc);
 		assert!(!restored.is_playing);

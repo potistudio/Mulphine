@@ -1,5 +1,5 @@
-//! The SoundCloud page: searching SoundCloud, opening track and playlist addresses, and playing,
-//! queueing, or saving what was found.
+//! The SoundCloud pages: searching SoundCloud, opening track and playlist addresses, the public
+//! likes and playlists of an account, and playing, queueing, or saving what was found.
 //!
 //! Found tracks are played without entering the library ([`AppState::streams`]) until the user
 //! adds them. Their artwork is downloaded in the background once they are played or added.
@@ -12,90 +12,327 @@ use std::sync::{Arc, OnceLock};
 
 use dioxus::prelude::*;
 
-use super::app::{Ctx, ToastKind, use_ctx};
+use super::app::{Ctx, Route, ToastKind, use_ctx};
 use super::icons;
 use super::virtual_rows::{VirtualRowGroup, use_virtual_rows};
-use super::widgets::{Equalizer, TRACK_ROW_HEIGHT};
-use crate::domain::{TrackId, format_duration};
-use crate::online::{LookupError, SoundCloudCatalog, SoundCloudTrack, is_soundcloud_url};
+use super::widgets::{Equalizer, TRACK_ROW_HEIGHT, summary_line};
+use crate::domain::{SoundCloudAccount, TrackId, format_duration};
+use crate::online::{
+	AccountPlaylists, LookupError, MAX_LIKED_TRACKS, Opened, SoundCloudCatalog, SoundCloudPlaylist, SoundCloudTrack,
+	is_soundcloud_url,
+};
 
-/// What the SoundCloud page shows, kept while other pages are shown.
+/// Most tracks whose artwork is downloaded when a list is played, from the selected one on.
+const ARTWORK_AHEAD: usize = 50;
+
+/// What the SoundCloud pages show, kept while other pages are shown.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct SoundCloudSearch {
+pub struct SoundCloudView {
+	pub tab: SoundCloudTab,
 	/// Text of the last search that was sent.
 	pub query: String,
-	pub status: SearchStatus,
-	/// Tracks found by the last search that finished.
-	pub results: Rc<Vec<SoundCloudTrack>>,
-	/// Identifies the latest search; the answers of older ones are dropped.
+	/// Tracks found by the last search.
+	pub results: Remote<Rc<Vec<SoundCloudTrack>>>,
+	/// The lookup of a profile address typed on the likes or playlists tab.
+	pub account_lookup: Remote<()>,
+	/// Tracks the chosen account liked.
+	pub likes: Remote<Rc<Vec<SoundCloudTrack>>>,
+	/// Playlists the chosen account made or liked.
+	pub playlists: Remote<Rc<AccountPlaylists>>,
+	/// The playlist opened last.
+	pub playlist: Option<OpenPlaylist>,
+	/// Identifies the latest load; answers of replaced loads are dropped.
 	seq: u64,
 }
 
-/// Progress of the latest SoundCloud search.
+/// Tabs of the SoundCloud page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SoundCloudTab {
+	#[default]
+	Search,
+	Likes,
+	Playlists,
+}
+
+/// Something loaded from SoundCloud.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub enum SearchStatus {
-	/// Nothing was searched yet.
+pub enum Remote<T> {
+	/// Not requested yet.
 	#[default]
 	Idle,
-	Searching,
-	Done,
-	/// The search failed, with a message for the user.
+	/// Requested by the load with this sequence number.
+	Loading(u64),
+	Ready(T),
+	/// The request failed, with a message for the user.
 	Failed(String),
 }
 
-/// The catalog shared by every search, so that the client id is fetched once.
+/// A SoundCloud playlist shown on its page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenPlaylist {
+	pub id: u64,
+	/// What is known of it: from the card that opened it until its tracks arrive.
+	pub summary: Option<SoundCloudPlaylist>,
+	pub tracks: Remote<Rc<Vec<SoundCloudTrack>>>,
+}
+
+/// The catalog shared by every request, so that the client id is fetched once.
 fn catalog() -> Arc<SoundCloudCatalog> {
 	static CATALOG: OnceLock<Arc<SoundCloudCatalog>> = OnceLock::new();
 	Arc::clone(CATALOG.get_or_init(|| Arc::new(SoundCloudCatalog::new())))
 }
 
-/// Message for the user about a failed search.
-fn search_error(err: &LookupError) -> String {
+/// Message for the user about a failed request, with `not_found` for a missing item.
+fn request_error(err: &LookupError, not_found: &str) -> String {
 	match err {
-		LookupError::Http(ureq::Error::StatusCode(404)) => "URL の曲やプレイリストが見つかりませんでした".to_owned(),
+		LookupError::Http(ureq::Error::StatusCode(404)) => not_found.to_owned(),
 		LookupError::Http(_) => "SoundCloud に接続できませんでした。インターネット接続を確認してください".to_owned(),
 		_ => "SoundCloud の応答を読み取れませんでした".to_owned(),
 	}
 }
 
+/// Picks one slot of [`SoundCloudView`] to load into.
+type Slot<U> = fn(&mut SoundCloudView) -> Option<&mut Remote<U>>;
+
 impl Ctx {
-	/// Searches SoundCloud for `query`, or opens it when it is the address of a track or playlist.
+	/// Loads something into `slot` of the SoundCloud view: runs `fetch` on a blocking thread and
+	/// stores what `finish` makes of its result. A later load of the same slot replaces this one.
+	fn load_soundcloud<T, U>(
+		self,
+		slot: Slot<U>,
+		not_found: &'static str,
+		fetch: impl FnOnce(&SoundCloudCatalog) -> Result<T, LookupError> + Send + 'static,
+		finish: impl FnOnce(Self, T) -> Remote<U> + 'static,
+	) where
+		T: Send + 'static,
+		U: Clone + 'static,
+	{
+		let mut view = self.soundcloud;
+		let seq = {
+			let mut view = view.write();
+			view.seq = view.seq.wrapping_add(1);
+			let seq = view.seq;
+			let Some(target) = slot(&mut view) else {
+				return;
+			};
+			*target = Remote::Loading(seq);
+			seq
+		};
+		let is_current = move || {
+			let mut current = view.peek().clone();
+			matches!(slot(&mut current), Some(Remote::Loading(s)) if *s == seq)
+		};
+		Self::spawn_in_app(async move {
+			let catalog = catalog();
+			let result = tokio::task::spawn_blocking(move || fetch(&catalog)).await;
+			if !is_current() {
+				return;
+			}
+			let outcome = match result {
+				Ok(Ok(value)) => finish(self, value),
+				Ok(Err(err)) => Remote::Failed(request_error(&err, not_found)),
+				Err(_) => Remote::Failed("SoundCloud との通信中に問題が発生しました".to_owned()),
+			};
+			let mut view = view.write();
+			if let Some(target) = slot(&mut view)
+				&& matches!(target, Remote::Loading(s) if *s == seq)
+			{
+				*target = outcome;
+			}
+		});
+	}
+
+	/// Searches SoundCloud for `query`, or opens it when it is the address of a track, playlist,
+	/// or account.
 	pub fn search_soundcloud(self, query: String) {
 		let query = query.trim().to_owned();
 		if query.is_empty() {
 			return;
 		}
-		let mut search = self.soundcloud;
-		let seq = {
-			let mut search = search.write();
-			search.seq = search.seq.wrapping_add(1);
-			search.query.clone_from(&query);
-			search.status = SearchStatus::Searching;
-			search.seq
-		};
-		Self::spawn_in_app(async move {
-			let catalog = catalog();
-			let result = tokio::task::spawn_blocking(move || {
+		let mut view = self.soundcloud;
+		view.write().query.clone_from(&query);
+		self.load_soundcloud(
+			|v| Some(&mut v.results),
+			"URL の曲やプレイリストが見つかりませんでした",
+			move |catalog| {
 				if is_soundcloud_url(&query) {
 					catalog.open_url(&query)
 				} else {
-					catalog.search(&query)
+					catalog.search(&query).map(Opened::Tracks)
 				}
-			})
-			.await;
-			let mut search = search.write();
-			if search.seq != seq {
+			},
+			|ctx, opened| match opened {
+				Opened::Tracks(tracks) => Remote::Ready(Rc::new(tracks)),
+				Opened::Account(account) => {
+					ctx.choose_soundcloud_account(account, SoundCloudTab::Likes);
+					Remote::Idle
+				}
+			},
+		);
+	}
+
+	/// Shows the SoundCloud tab `tab`, loading what it shows when needed.
+	pub fn show_soundcloud_tab(self, tab: SoundCloudTab) {
+		let mut view = self.soundcloud;
+		if view.peek().tab != tab {
+			view.write().tab = tab;
+		}
+		let view = view.peek();
+		let has_account = self.state.peek().soundcloud_account.is_some();
+		match tab {
+			SoundCloudTab::Likes if has_account && matches!(view.likes, Remote::Idle) => {
+				drop(view);
+				self.load_soundcloud_likes();
+			}
+			SoundCloudTab::Playlists if has_account && matches!(view.playlists, Remote::Idle) => {
+				drop(view);
+				self.load_soundcloud_playlists();
+			}
+			_ => {}
+		}
+	}
+
+	/// Looks up the account at the profile address `url` and shows its likes or playlists.
+	pub fn find_soundcloud_account(self, url: String) {
+		let url = url.trim().to_owned();
+		if url.is_empty() {
+			return;
+		}
+		let tab = self.soundcloud.peek().tab;
+		self.load_soundcloud(
+			|v| Some(&mut v.account_lookup),
+			"このアドレスのアカウントが見つかりませんでした",
+			move |catalog| {
+				if is_soundcloud_url(&url) {
+					catalog.open_url(&url).map(Some)
+				} else {
+					Ok(None)
+				}
+			},
+			move |ctx, opened| match opened {
+				Some(Opened::Account(account)) => {
+					ctx.choose_soundcloud_account(account, tab);
+					Remote::Idle
+				}
+				_ => Remote::Failed(
+					"SoundCloud のプロフィールの URL（https://soundcloud.com/ユーザー名）を入力してください".to_owned(),
+				),
+			},
+		);
+	}
+
+	/// Remembers `account` as the one whose likes and playlists are shown, and shows `tab`.
+	fn choose_soundcloud_account(self, account: SoundCloudAccount, tab: SoundCloudTab) {
+		let name = account.username.clone();
+		self.update(|s| s.set_soundcloud_account(Some(account)));
+		{
+			let mut view = self.soundcloud;
+			let mut view = view.write();
+			view.likes = Remote::Idle;
+			view.playlists = Remote::Idle;
+			view.account_lookup = Remote::Idle;
+		}
+		self.show_soundcloud_tab(tab);
+		self.toast(ToastKind::Info, format!("{name} のいいねとプレイリストを表示します"));
+	}
+
+	/// Forgets the chosen SoundCloud account.
+	pub fn forget_soundcloud_account(self) {
+		self.update(|s| s.set_soundcloud_account(None));
+		let mut view = self.soundcloud;
+		let mut view = view.write();
+		view.likes = Remote::Idle;
+		view.playlists = Remote::Idle;
+		view.account_lookup = Remote::Idle;
+	}
+
+	/// Loads the tracks the chosen account liked.
+	pub fn load_soundcloud_likes(self) {
+		let Some(account) = self.state.peek().soundcloud_account.clone() else {
+			return;
+		};
+		self.load_soundcloud(
+			|v| Some(&mut v.likes),
+			"アカウントが見つかりませんでした",
+			move |catalog| catalog.liked_tracks(account.id),
+			|_, tracks| Remote::Ready(Rc::new(tracks)),
+		);
+	}
+
+	/// Loads the playlists the chosen account made or liked.
+	pub fn load_soundcloud_playlists(self) {
+		let Some(account) = self.state.peek().soundcloud_account.clone() else {
+			return;
+		};
+		self.load_soundcloud(
+			|v| Some(&mut v.playlists),
+			"アカウントが見つかりませんでした",
+			move |catalog| catalog.playlists(account.id),
+			|_, playlists| Remote::Ready(Rc::new(playlists)),
+		);
+	}
+
+	/// Opens the page of the SoundCloud playlist `playlist`.
+	pub fn open_soundcloud_playlist(self, playlist: &SoundCloudPlaylist) {
+		self.load_soundcloud_playlist(playlist.id, Some(playlist.clone()), false);
+		self.navigate(Route::SoundCloudPlaylist(playlist.id));
+	}
+
+	/// Loads the tracks of the SoundCloud playlist `id`, and plays them once loaded when `play`.
+	pub fn load_soundcloud_playlist(self, id: u64, summary: Option<SoundCloudPlaylist>, play: bool) {
+		{
+			let mut view = self.soundcloud;
+			let mut view = view.write();
+			match view.playlist.as_mut() {
+				Some(open) if open.id == id => {
+					if summary.is_some() {
+						open.summary = summary;
+					}
+				}
+				_ => {
+					view.playlist = Some(OpenPlaylist {
+						id,
+						summary,
+						tracks: Remote::Idle,
+					});
+				}
+			}
+			if let Some(OpenPlaylist {
+				tracks: Remote::Ready(tracks),
+				..
+			}) = &view.playlist
+			{
+				// Already loaded.
+				if play {
+					let tracks = Rc::clone(tracks);
+					drop(view);
+					self.play_soundcloud(&tracks, 0);
+				}
 				return;
 			}
-			match result {
-				Ok(Ok(tracks)) => {
-					search.results = Rc::new(tracks);
-					search.status = SearchStatus::Done;
+		}
+		self.load_soundcloud(
+			|v| Some(&mut v.playlist.as_mut()?.tracks),
+			"プレイリストが見つかりませんでした",
+			move |catalog| catalog.playlist(id),
+			move |ctx, (summary, tracks)| {
+				let mut view = ctx.soundcloud;
+				if let Some(open) = view.write().playlist.as_mut().filter(|p| p.id == id) {
+					open.summary = Some(summary);
 				}
-				Ok(Err(err)) => search.status = SearchStatus::Failed(search_error(&err)),
-				Err(_) => search.status = SearchStatus::Failed("検索中に問題が発生しました".to_owned()),
-			}
-		});
+				if play {
+					ctx.play_soundcloud(&tracks, 0);
+				}
+				Remote::Ready(Rc::new(tracks))
+			},
+		);
+	}
+
+	/// Adds the playable ones of `tracks` as streams and returns their ids, in order.
+	fn soundcloud_ids(self, tracks: &[SoundCloudTrack]) -> (Vec<TrackId>, Vec<SoundCloudTrack>) {
+		let playable: Vec<SoundCloudTrack> = tracks.iter().filter(|t| t.playable).cloned().collect();
+		let ids = self.mutate(|s| s.add_soundcloud_tracks(playable.iter().map(SoundCloudTrack::to_track).collect()));
+		(ids, playable)
 	}
 
 	/// Plays the playable ones of `tracks`, starting at `tracks[index]`.
@@ -103,18 +340,31 @@ impl Ctx {
 		let Some(selected) = tracks.get(index).filter(|t| t.playable) else {
 			return;
 		};
-		let playable: Vec<&SoundCloudTrack> = tracks.iter().filter(|t| t.playable).collect();
-		let start = playable.iter().position(|t| t.id == selected.id).unwrap_or(0);
-		let ids = self.mutate(|s| s.add_soundcloud_tracks(playable.iter().map(|t| t.to_track()).collect()));
+		let selected = selected.id;
+		let (ids, playable) = self.soundcloud_ids(tracks);
+		let start = playable.iter().position(|t| t.id == selected).unwrap_or(0);
 		self.play_list(&ids, start);
-		// The artwork of the selected track first, then of the tracks after it.
+		self.fetch_soundcloud_artwork_from(&ids, &playable, start);
+	}
+
+	/// Plays the playable ones of `tracks` in random order.
+	pub fn shuffle_soundcloud(self, tracks: &[SoundCloudTrack]) {
+		let (ids, playable) = self.soundcloud_ids(tracks);
+		self.shuffle_all(&ids);
+		let current = self.state.peek().queue.current;
+		let start = current.and_then(|c| ids.iter().position(|id| *id == c)).unwrap_or(0);
+		self.fetch_soundcloud_artwork_from(&ids, &playable, start);
+	}
+
+	/// Downloads the artwork of the tracks from `start` on, up to [`ARTWORK_AHEAD`] of them.
+	fn fetch_soundcloud_artwork_from(self, ids: &[TrackId], tracks: &[SoundCloudTrack], start: usize) {
 		let artwork: Vec<(TrackId, SoundCloudTrack)> = ids
 			.iter()
 			.copied()
-			.zip(playable.into_iter().cloned())
+			.zip(tracks.iter().cloned())
 			.cycle()
 			.skip(start)
-			.take(ids.len())
+			.take(ids.len().min(ARTWORK_AHEAD))
 			.collect();
 		self.fetch_soundcloud_artwork(artwork);
 	}
@@ -179,26 +429,67 @@ impl Ctx {
 	}
 }
 
-/// The SoundCloud page.
+/// The SoundCloud page: search, and the likes and playlists of the chosen account.
 #[component]
 pub fn SoundCloudPage() -> Element {
 	let ctx = use_ctx();
-	let mut input = use_signal(|| ctx.soundcloud.peek().query.clone());
-	let (status, results, query) = {
-		let search = ctx.soundcloud.read();
-		(search.status.clone(), Rc::clone(&search.results), search.query.clone())
+	let tab = ctx.soundcloud.read().tab;
+	let subtitle = match tab {
+		SoundCloudTab::Search => "曲を検索するか、曲やプレイリストの URL を貼り付けて再生できます",
+		SoundCloudTab::Likes | SoundCloudTab::Playlists => "アカウントが公開しているいいねとプレイリストを再生できます",
 	};
-	let searching = status == SearchStatus::Searching;
-	let text = input();
-	let submit = move || ctx.search_soundcloud(input.peek().clone());
+	let tabs = [
+		(SoundCloudTab::Search, "検索"),
+		(SoundCloudTab::Likes, "いいね"),
+		(SoundCloudTab::Playlists, "プレイリスト"),
+	];
 
 	rsx! {
 		header { class: "page-header",
 			div { class: "page-heading",
 				h1 { class: "page-title", "SoundCloud" }
-				p { class: "page-subtitle", "曲を検索するか、曲やプレイリストの URL を貼り付けて再生できます" }
+				p { class: "page-subtitle", "{subtitle}" }
 			}
 		}
+		div { class: "sort-bar soundcloud-tabs", role: "tablist", "aria-label": "SoundCloud の表示",
+			for (value , label) in tabs {
+				button {
+					class: if value == tab { "sort-pill active" } else { "sort-pill" },
+					role: "tab",
+					"aria-selected": value == tab,
+					onclick: move |_| ctx.show_soundcloud_tab(value),
+					"{label}"
+				}
+			}
+		}
+		match tab {
+			SoundCloudTab::Search => rsx! {
+				SearchTab {}
+			},
+			SoundCloudTab::Likes => rsx! {
+				LikesTab {}
+			},
+			SoundCloudTab::Playlists => rsx! {
+				PlaylistsTab {}
+			},
+		}
+	}
+}
+
+/// Search box and the tracks found.
+#[component]
+fn SearchTab() -> Element {
+	let ctx = use_ctx();
+	let mut input = use_signal(|| ctx.soundcloud.peek().query.clone());
+	let (results, query) = {
+		let view = ctx.soundcloud.read();
+		(view.results.clone(), view.query.clone())
+	};
+	let searching = matches!(results, Remote::Loading(_));
+	let text = input();
+	let submit = move || ctx.search_soundcloud(input.peek().clone());
+
+	rsx! {
 		div { class: "soundcloud-bar", role: "search",
 			label { class: "search-field soundcloud-field",
 				{icons::search()}
@@ -228,41 +519,417 @@ pub fn SoundCloudPage() -> Element {
 				}
 			}
 		}
-		match status {
-			SearchStatus::Idle => rsx! {
+		match results {
+			Remote::Idle => rsx! {
 				div { class: "empty-state compact",
 					div { class: "empty-icon", {icons::cloud()} }
 					h2 { "SoundCloud の曲を聴く" }
-					p { "見つけた曲はライブラリに追加しなくても再生でき、＋ボタンでライブラリに追加できます。" }
-				}
-			},
-			SearchStatus::Searching => rsx! {
-				div { class: "empty-state compact",
-					span { class: "spinner large" }
-					p { "「{query}」を検索しています…" }
-				}
-			},
-			SearchStatus::Failed(message) => rsx! {
-				div { class: "empty-state compact",
-					div { class: "empty-icon", {icons::alert_circle()} }
-					h2 { "検索できませんでした" }
-					p { "{message}" }
-					button { class: "button secondary", onclick: move |_| ctx.search_soundcloud(query.clone()),
-						span { "再試行" }
+					p {
+						"見つけた曲はライブラリに追加しなくても再生でき、＋ボタンでライブラリに追加できます。プロフィールの URL を開くと、そのアカウントのいいねとプレイリストを表示します。"
 					}
 				}
 			},
-			SearchStatus::Done if results.is_empty() => rsx! {
+			Remote::Loading(_) => rsx! {
+				Loading { message: format!("「{query}」を検索しています…") }
+			},
+			Remote::Failed(message) => rsx! {
+				Failure {
+					title: "検索できませんでした",
+					message,
+					on_retry: move |_| ctx.search_soundcloud(query.clone()),
+				}
+			},
+			Remote::Ready(tracks) if tracks.is_empty() => rsx! {
 				div { class: "empty-state compact",
 					div { class: "empty-icon", {icons::search()} }
 					h2 { "曲が見つかりませんでした" }
 					p { "別のキーワードや URL を試してみてください。" }
 				}
 			},
-			SearchStatus::Done => rsx! {
-				h2 { class: "section-title", "曲（{results.len()}）" }
-				SoundCloudList { tracks: results }
+			Remote::Ready(tracks) => rsx! {
+				h2 { class: "section-title", "曲（{tracks.len()}）" }
+				SoundCloudList { tracks }
 			},
+		}
+	}
+}
+
+/// The chosen account, as `use_memo` so that only a change of it re-renders.
+fn use_account() -> Memo<Option<SoundCloudAccount>> {
+	let ctx = use_ctx();
+	use_memo(move || ctx.state.read().soundcloud_account.clone())
+}
+
+/// The tracks the chosen account liked.
+#[component]
+fn LikesTab() -> Element {
+	let ctx = use_ctx();
+	let Some(account) = use_account()() else {
+		return rsx! {
+			AccountForm {}
+		};
+	};
+	let likes = ctx.soundcloud.read().likes.clone();
+	rsx! {
+		AccountBar {
+			account,
+			loading: matches!(likes, Remote::Loading(_)),
+			on_reload: move |_| ctx.load_soundcloud_likes(),
+		}
+		match likes {
+			Remote::Idle | Remote::Loading(_) => rsx! {
+				Loading { message: "いいねした曲を読み込んでいます…" }
+			},
+			Remote::Failed(message) => rsx! {
+				Failure {
+					title: "いいねを読み込めませんでした",
+					message,
+					on_retry: move |_| ctx.load_soundcloud_likes(),
+				}
+			},
+			Remote::Ready(tracks) if tracks.is_empty() => rsx! {
+				div { class: "empty-state compact",
+					div { class: "empty-icon", {icons::music_note()} }
+					h2 { "公開されているいいねはありません" }
+					p { "いいねを非公開にしているアカウントの曲は表示できません。" }
+				}
+			},
+			Remote::Ready(tracks) => rsx! {
+				div { class: "soundcloud-section-head",
+					h2 { class: "section-title", "いいねした曲（{tracks.len()}）" }
+					PlayAll { tracks: Rc::clone(&tracks) }
+				}
+				if tracks.len() >= MAX_LIKED_TRACKS {
+					p { class: "soundcloud-note", "新しい順に {MAX_LIKED_TRACKS} 曲まで表示しています。" }
+				}
+				SoundCloudList { tracks }
+			},
+		}
+	}
+}
+
+/// The playlists the chosen account made or liked.
+#[component]
+fn PlaylistsTab() -> Element {
+	let ctx = use_ctx();
+	let Some(account) = use_account()() else {
+		return rsx! {
+			AccountForm {}
+		};
+	};
+	let playlists = ctx.soundcloud.read().playlists.clone();
+	rsx! {
+		AccountBar {
+			account,
+			loading: matches!(playlists, Remote::Loading(_)),
+			on_reload: move |_| ctx.load_soundcloud_playlists(),
+		}
+		match playlists {
+			Remote::Idle | Remote::Loading(_) => rsx! {
+				Loading { message: "プレイリストを読み込んでいます…" }
+			},
+			Remote::Failed(message) => rsx! {
+				Failure {
+					title: "プレイリストを読み込めませんでした",
+					message,
+					on_retry: move |_| ctx.load_soundcloud_playlists(),
+				}
+			},
+			Remote::Ready(playlists) if playlists.own.is_empty() && playlists.liked.is_empty() => rsx! {
+				div { class: "empty-state compact",
+					div { class: "empty-icon", {icons::playlist()} }
+					h2 { "公開されているプレイリストはありません" }
+					p { "非公開のプレイリストは表示できません。" }
+				}
+			},
+			Remote::Ready(playlists) => rsx! {
+				if !playlists.own.is_empty() {
+					h2 { class: "section-title", "作成したプレイリスト（{playlists.own.len()}）" }
+					div { class: "card-grid soundcloud-grid",
+						for playlist in playlists.own.iter().cloned() {
+							PlaylistCard { key: "{playlist.id}", playlist }
+						}
+					}
+				}
+				if !playlists.liked.is_empty() {
+					h2 { class: "section-title", "いいねしたプレイリスト（{playlists.liked.len()}）" }
+					div { class: "card-grid soundcloud-grid",
+						for playlist in playlists.liked.iter().cloned() {
+							PlaylistCard { key: "{playlist.id}", playlist }
+						}
+					}
+				}
+			},
+		}
+	}
+}
+
+/// Asks for the profile address of the account to show.
+#[component]
+fn AccountForm() -> Element {
+	let ctx = use_ctx();
+	let mut input = use_signal(String::new);
+	let lookup = ctx.soundcloud.read().account_lookup.clone();
+	let busy = matches!(lookup, Remote::Loading(_));
+	let text = input();
+	let submit = move || ctx.find_soundcloud_account(input.peek().clone());
+	rsx! {
+		div { class: "empty-state compact soundcloud-account-form",
+			div { class: "empty-icon", {icons::artist()} }
+			h2 { "SoundCloud のアカウントを表示" }
+			p {
+				"プロフィールの URL を入力すると、そのアカウントが公開しているいいねとプレイリストを表示します。ログインは不要です。"
+			}
+			div { class: "soundcloud-bar",
+				label { class: "search-field soundcloud-field",
+					{icons::cloud()}
+					input {
+						r#type: "url",
+						placeholder: "https://soundcloud.com/ユーザー名",
+						"aria-label": "SoundCloud のプロフィールの URL",
+						autocomplete: "off",
+						spellcheck: "false",
+						value: "{text}",
+						oninput: move |event| input.set(event.value()),
+						onkeydown: move |event| {
+							if event.key() == Key::Enter && !event.is_composing() {
+								submit();
+							}
+						},
+					}
+				}
+				button {
+					class: "button primary",
+					disabled: text.trim().is_empty() || busy,
+					onclick: move |_| submit(),
+					if busy {
+						span { class: "spinner" }
+					}
+					span { "表示" }
+				}
+			}
+			if let Remote::Failed(message) = lookup {
+				p { class: "soundcloud-error", role: "alert", "{message}" }
+			}
+		}
+	}
+}
+
+/// The chosen account, with buttons to reload or change it.
+#[component]
+fn AccountBar(account: SoundCloudAccount, loading: bool, on_reload: EventHandler<()>) -> Element {
+	let ctx = use_ctx();
+	rsx! {
+		div { class: "soundcloud-account",
+			div { class: "artwork round soundcloud-avatar",
+				if let Some(url) = &account.avatar_url {
+					img { src: "{url}", alt: "", draggable: "false" }
+				} else {
+					div { class: "artwork-placeholder", {icons::artist()} }
+				}
+			}
+			div { class: "soundcloud-account-text",
+				span { class: "soundcloud-account-name ellipsis", "{account.username}" }
+				span { class: "soundcloud-account-url ellipsis", "{account.url}" }
+			}
+			button {
+				class: "button secondary",
+				disabled: loading,
+				onclick: move |_| on_reload.call(()),
+				"更新"
+			}
+			button {
+				class: "button secondary",
+				onclick: move |_| ctx.forget_soundcloud_account(),
+				"アカウントを変更"
+			}
+		}
+	}
+}
+
+/// Buttons that play the playable ones of `tracks` in order or shuffled.
+#[component]
+fn PlayAll(tracks: Rc<Vec<SoundCloudTrack>>) -> Element {
+	let ctx = use_ctx();
+	let first = tracks.iter().position(|t| t.playable);
+	let shuffled = Rc::clone(&tracks);
+	rsx! {
+		div { class: "page-actions",
+			button {
+				class: "button primary",
+				disabled: first.is_none(),
+				onclick: move |_| {
+					if let Some(first) = first {
+						ctx.play_soundcloud(&tracks, first);
+					}
+				},
+				{icons::play()}
+				span { "再生" }
+			}
+			button {
+				class: "button secondary",
+				disabled: first.is_none(),
+				onclick: move |_| ctx.shuffle_soundcloud(&shuffled),
+				{icons::shuffle()}
+				span { "シャッフル" }
+			}
+		}
+	}
+}
+
+/// A playlist in a grid: opens its page, or plays it from the cover.
+#[component]
+fn PlaylistCard(playlist: SoundCloudPlaylist) -> Element {
+	let ctx = use_ctx();
+	let cover = playlist.cover_url();
+	let kind = if playlist.is_album {
+		"アルバム"
+	} else {
+		"プレイリスト"
+	};
+	let subtitle = format!("{}・{}曲", playlist.owner, playlist.track_count);
+	let (open, play) = (playlist.clone(), playlist.clone());
+	rsx! {
+		div { class: "album-card",
+			div {
+				class: "album-link",
+				role: "button",
+				tabindex: "0",
+				title: "{playlist.title}",
+				"aria-label": "{kind}「{playlist.title}」（{playlist.owner}）",
+				onclick: move |_| ctx.open_soundcloud_playlist(&open),
+				div { class: "album-cover",
+					div { class: "artwork cover",
+						if let Some(url) = cover {
+							img { src: "{url}", alt: "", loading: "lazy", draggable: "false" }
+						} else {
+							div { class: "artwork-placeholder playlist", {icons::playlist()} }
+						}
+					}
+				}
+				div { class: "card-title ellipsis", "{playlist.title}" }
+				div { class: "card-subtitle ellipsis", "{subtitle}" }
+			}
+			div { class: "album-cover-actions",
+				button {
+					class: "cover-play",
+					title: "再生",
+					"aria-label": "{playlist.title}を再生",
+					onclick: move |_| ctx.load_soundcloud_playlist(play.id, Some(play.clone()), true),
+					{icons::play()}
+				}
+			}
+		}
+	}
+}
+
+/// The page of a SoundCloud playlist.
+#[component]
+pub fn SoundCloudPlaylistPage(id: u64) -> Element {
+	let ctx = use_ctx();
+	use_effect(move || {
+		let loaded = ctx
+			.soundcloud
+			.peek()
+			.playlist
+			.as_ref()
+			.is_some_and(|p| p.id == id && matches!(p.tracks, Remote::Loading(_) | Remote::Ready(_)));
+		if !loaded {
+			ctx.load_soundcloud_playlist(id, None, false);
+		}
+	});
+	let open = ctx.soundcloud.read().playlist.clone().filter(|p| p.id == id);
+	let summary = open.as_ref().and_then(|p| p.summary.clone());
+	let tracks = open.map_or(Remote::Idle, |p| p.tracks);
+	let kind = match &summary {
+		Some(p) if p.is_album => "SoundCloud のアルバム",
+		_ => "SoundCloud のプレイリスト",
+	};
+	let cover = summary.as_ref().and_then(SoundCloudPlaylist::cover_url);
+	let meta = match (&tracks, &summary) {
+		(Remote::Ready(tracks), _) => {
+			let total: f64 = tracks.iter().map(|t| t.duration_secs.max(0.0)).sum();
+			summary_line(tracks.len(), total)
+		}
+		(_, Some(p)) => summary_line(p.track_count, p.duration_secs),
+		_ => String::new(),
+	};
+
+	rsx! {
+		button {
+			class: "back-link",
+			onclick: move |_| ctx.navigate_back(Route::SoundCloud),
+			{icons::chevron_left()}
+			span { "SoundCloud" }
+		}
+		section { class: "detail-hero",
+			div { class: "artwork hero-cover",
+				if let Some(url) = cover {
+					img { src: "{url}", alt: "", draggable: "false" }
+				} else {
+					div { class: "artwork-placeholder playlist", {icons::playlist()} }
+				}
+			}
+			div { class: "hero-info",
+				span { class: "eyebrow", "{kind}" }
+				if let Some(summary) = &summary {
+					h1 { class: "hero-title", "{summary.title}" }
+					span { class: "hero-artist plain", "{summary.owner}" }
+				}
+				p { class: "hero-meta", "{meta}" }
+				div { class: "hero-actions",
+					if let Remote::Ready(tracks) = &tracks {
+						PlayAll { tracks: Rc::clone(tracks) }
+					}
+				}
+			}
+		}
+		match tracks {
+			Remote::Idle | Remote::Loading(_) => rsx! {
+				Loading { message: "曲を読み込んでいます…" }
+			},
+			Remote::Failed(message) => rsx! {
+				Failure {
+					title: "プレイリストを読み込めませんでした",
+					message,
+					on_retry: move |_| ctx.load_soundcloud_playlist(id, None, false),
+				}
+			},
+			Remote::Ready(tracks) if tracks.is_empty() => rsx! {
+				div { class: "empty-state compact",
+					div { class: "empty-icon", {icons::playlist()} }
+					h2 { "このプレイリストには曲がありません" }
+				}
+			},
+			Remote::Ready(tracks) => rsx! {
+				SoundCloudList { tracks }
+			},
+		}
+	}
+}
+
+/// Shown while something loads from SoundCloud.
+#[component]
+fn Loading(message: String) -> Element {
+	rsx! {
+		div { class: "empty-state compact",
+			span { class: "spinner large" }
+			p { "{message}" }
+		}
+	}
+}
+
+/// Shown when something could not be loaded from SoundCloud.
+#[component]
+fn Failure(title: String, message: String, on_retry: EventHandler<()>) -> Element {
+	rsx! {
+		div { class: "empty-state compact",
+			div { class: "empty-icon", {icons::alert_circle()} }
+			h2 { "{title}" }
+			p { "{message}" }
+			button { class: "button secondary", onclick: move |_| on_retry.call(()),
+				span { "再試行" }
+			}
 		}
 	}
 }

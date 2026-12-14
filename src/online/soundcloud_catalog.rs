@@ -1,4 +1,5 @@
-//! Tracks on SoundCloud: searching, opening track and playlist addresses, and their artwork.
+//! Tracks on SoundCloud: searching, opening track, playlist, and profile addresses, the public
+//! likes and playlists of accounts, and artwork.
 //!
 //! The answers come from the API of SoundCloud's web app ([`soundcloud_api`]), whose objects are
 //! undocumented, so every field may be missing.
@@ -6,11 +7,14 @@
 use std::collections::HashMap;
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use super::client::{Http, LookupError};
-use super::soundcloud_api::{self, Collection};
+use super::soundcloud_api::{self, API_BASE, Collection, MAX_RESPONSE_BYTES};
 use crate::audio::metadata::{UNKNOWN_ARTIST, process_artwork};
-use crate::domain::{ArtworkAsset, ArtworkId, Track, TrackId, TrackSource, now_epoch_secs, sanitize_duration_secs};
+use crate::domain::{
+	ArtworkAsset, ArtworkId, SoundCloudAccount, Track, TrackId, TrackSource, now_epoch_secs, sanitize_duration_secs,
+};
 
 /// Tracks requested per search.
 const SEARCH_LIMIT: &str = "40";
@@ -20,6 +24,12 @@ const TRACKS_PER_REQUEST: usize = 50;
 const MAX_PLAYLIST_TRACKS: usize = 500;
 /// Largest artwork accepted, in bytes.
 const MAX_ARTWORK_BYTES: u64 = 8 * 1024 * 1024;
+/// Items requested per page of likes and playlists.
+const PAGE_LIMIT: &str = "200";
+/// Most liked tracks that are listed, the most recent first.
+pub const MAX_LIKED_TRACKS: usize = 2000;
+/// Most playlists of an account that are listed, of each kind.
+const MAX_PLAYLISTS: usize = 500;
 
 /// A track found on SoundCloud.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,9 +61,7 @@ impl SoundCloudTrack {
 
 	/// Address of the artwork in 500×500, the size stored with the track.
 	pub fn large_artwork_url(&self) -> Option<String> {
-		self.artwork_url
-			.as_deref()
-			.map(|url| url.replacen("-large.", "-t500x500.", 1))
+		self.artwork_url.as_deref().map(|url| resized(url, "t500x500"))
 	}
 
 	/// A new track of this SoundCloud track, ready for [`crate::state::AppState`]. Its artwork is
@@ -80,6 +88,53 @@ impl SoundCloudTrack {
 			},
 		}
 	}
+}
+
+/// A playlist or album on SoundCloud.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundCloudPlaylist {
+	/// SoundCloud's numeric id of the playlist.
+	pub id: u64,
+	/// Address of the playlist's page.
+	pub url: String,
+	pub title: String,
+	/// Name of the account that made it.
+	pub owner: String,
+	pub track_count: usize,
+	pub duration_secs: f64,
+	pub is_album: bool,
+	/// Address of the artwork in SoundCloud's 100×100 size.
+	artwork_url: Option<String>,
+}
+
+impl SoundCloudPlaylist {
+	/// Address of the artwork in 500×500, sharp on cards and the playlist page, if it has one.
+	pub fn cover_url(&self) -> Option<String> {
+		self.artwork_url.as_deref().map(|url| resized(url, "t500x500"))
+	}
+}
+
+/// The public playlists of an account.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AccountPlaylists {
+	/// Playlists and albums the account made, the most recent first.
+	pub own: Vec<SoundCloudPlaylist>,
+	/// Playlists of others the account liked, the most recently liked first.
+	pub liked: Vec<SoundCloudPlaylist>,
+}
+
+/// What a SoundCloud address leads to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Opened {
+	/// A track, or the tracks of a playlist or album, in order.
+	Tracks(Vec<SoundCloudTrack>),
+	/// The profile of an account.
+	Account(SoundCloudAccount),
+}
+
+/// The address of a SoundCloud image (which ends in `-large.jpg`, its 100×100 size) in `size`.
+fn resized(url: &str, size: &str) -> String {
+	url.replacen("-large.", &format!("-{size}."), 1)
 }
 
 /// Returns `true` when `text` is the address of something on SoundCloud, such as a track or a
@@ -134,10 +189,9 @@ impl SoundCloudCatalog {
 			.collect())
 	}
 
-	/// The track at `url`, or the tracks of the playlist or album at `url`, in order.
-	///
-	/// Addresses of anything else, such as an account, yield no tracks.
-	pub fn open_url(&self, url: &str) -> Result<Vec<SoundCloudTrack>, LookupError> {
+	/// The track, playlist, album, or account at `url`. Addresses of anything else yield no
+	/// tracks.
+	pub fn open_url(&self, url: &str) -> Result<Opened, LookupError> {
 		let url = url.trim();
 		let url = if url.starts_with("http") {
 			url.to_owned()
@@ -145,11 +199,66 @@ impl SoundCloudCatalog {
 			format!("https://{url}")
 		};
 		let resolved: Resolved = soundcloud_api::api(&self.http, "resolve", &[("url", &url)])?;
-		match resolved.kind.as_str() {
-			"track" => Ok(resolved.track.to_soundcloud_track().into_iter().collect()),
-			"playlist" => self.complete(resolved.tracks),
-			_ => Ok(Vec::new()),
+		Ok(match resolved.kind.as_str() {
+			"track" => Opened::Tracks(resolved.track.to_soundcloud_track().into_iter().collect()),
+			"playlist" => Opened::Tracks(self.complete(resolved.tracks)?),
+			"user" => match resolved.to_account() {
+				Some(account) => Opened::Account(account),
+				None => Opened::Tracks(Vec::new()),
+			},
+			_ => Opened::Tracks(Vec::new()),
+		})
+	}
+
+	/// The tracks the account `account_id` liked, the most recently liked first, up to
+	/// [`MAX_LIKED_TRACKS`].
+	pub fn liked_tracks(&self, account_id: u64) -> Result<Vec<SoundCloudTrack>, LookupError> {
+		let likes: Vec<TrackLike> = self.pages(&format!("users/{account_id}/track_likes"), MAX_LIKED_TRACKS)?;
+		Ok(likes
+			.iter()
+			.filter_map(|like| like.track.as_ref()?.to_soundcloud_track())
+			.collect())
+	}
+
+	/// The public playlists the account `account_id` made or liked.
+	pub fn playlists(&self, account_id: u64) -> Result<AccountPlaylists, LookupError> {
+		let own: Vec<ApiPlaylist> = self.pages(&format!("users/{account_id}/playlists"), MAX_PLAYLISTS)?;
+		let liked: Vec<PlaylistLike> = self.pages(&format!("users/{account_id}/playlist_likes"), MAX_PLAYLISTS)?;
+		Ok(AccountPlaylists {
+			own: own.iter().filter_map(ApiPlaylist::to_soundcloud_playlist).collect(),
+			liked: liked
+				.iter()
+				.filter_map(|like| like.playlist.as_ref()?.to_soundcloud_playlist())
+				.collect(),
+		})
+	}
+
+	/// The playlist `playlist_id` and its tracks, in order.
+	pub fn playlist(&self, playlist_id: u64) -> Result<(SoundCloudPlaylist, Vec<SoundCloudTrack>), LookupError> {
+		let playlist: ApiPlaylist = soundcloud_api::api(&self.http, &format!("playlists/{playlist_id}"), &[])?;
+		let summary = playlist
+			.to_soundcloud_playlist()
+			.ok_or(LookupError::Http(ureq::Error::StatusCode(404)))?;
+		Ok((summary, self.complete(playlist.tracks)?))
+	}
+
+	/// The items of the paged list at `path`, following its pages until `max` items.
+	fn pages<T: DeserializeOwned>(&self, path: &str, max: usize) -> Result<Vec<T>, LookupError> {
+		let mut items = Vec::new();
+		let mut page: Collection<T> = soundcloud_api::api(&self.http, path, &[("limit", PAGE_LIMIT)])?;
+		loop {
+			let empty = page.collection.is_empty();
+			items.extend(page.collection);
+			// The client id goes only to the API itself.
+			match page.next_href {
+				Some(next) if !empty && items.len() < max && next.starts_with(&format!("{API_BASE}/")) => {
+					page = soundcloud_api::get_json(&self.http, &next, &[], MAX_RESPONSE_BYTES)?;
+				}
+				_ => break,
+			}
 		}
+		items.truncate(max);
+		Ok(items)
 	}
 
 	/// The playlist tracks `tracks` in full: the API sends only the ids of most of them.
@@ -182,14 +291,106 @@ impl SoundCloudCatalog {
 	}
 }
 
-/// Answer of `resolve`: a track, a playlist (with its tracks), or anything else.
+/// Answer of `resolve`: a track, a playlist (with its tracks), an account, or anything else.
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Resolved {
 	kind: String,
 	tracks: Vec<ApiTrack>,
+	/// Name of an account.
+	username: Option<String>,
+	/// Picture of an account.
+	avatar_url: Option<String>,
 	#[serde(flatten)]
 	track: ApiTrack,
+}
+
+impl Resolved {
+	/// The account it describes, when it is one with an id and a name.
+	fn to_account(&self) -> Option<SoundCloudAccount> {
+		let username = non_blank(self.username.as_deref())?;
+		let id = self.track.id;
+		if id == 0 {
+			return None;
+		}
+		Some(SoundCloudAccount {
+			id,
+			username: username.to_owned(),
+			url: self
+				.track
+				.permalink_url
+				.clone()
+				.unwrap_or_else(|| format!("https://api.soundcloud.com/users/{id}")),
+			avatar_url: self.avatar_url.clone().filter(|url| is_custom_image(url)),
+		})
+	}
+}
+
+/// A like of a track, as `track_likes` lists them.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TrackLike {
+	track: Option<ApiTrack>,
+}
+
+/// A like of a playlist, as `playlist_likes` lists them.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PlaylistLike {
+	playlist: Option<ApiPlaylist>,
+}
+
+/// A playlist or album of the API.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+struct ApiPlaylist {
+	id: u64,
+	title: Option<String>,
+	permalink_url: Option<String>,
+	artwork_url: Option<String>,
+	/// Length in milliseconds of all its tracks.
+	duration: Option<u64>,
+	track_count: Option<usize>,
+	is_album: Option<bool>,
+	user: Option<ApiUser>,
+	/// Its tracks, most of them with only their id. Missing from likes.
+	tracks: Vec<ApiTrack>,
+}
+
+impl ApiPlaylist {
+	/// The playlist as shown to the user, or `None` when it lacks an id or a title.
+	fn to_soundcloud_playlist(&self) -> Option<SoundCloudPlaylist> {
+		let title = non_blank(self.title.as_deref())?;
+		if self.id == 0 {
+			return None;
+		}
+		// Like SoundCloud, a playlist without artwork of its own shows that of its first track.
+		let artwork_url = self
+			.artwork_url
+			.clone()
+			.or_else(|| self.tracks.first()?.artwork_url.clone())
+			.filter(|url| is_custom_image(url));
+		Some(SoundCloudPlaylist {
+			id: self.id,
+			url: self
+				.permalink_url
+				.clone()
+				.unwrap_or_else(|| format!("https://api.soundcloud.com/playlists/{}", self.id)),
+			title: title.to_owned(),
+			owner: non_blank(self.user.as_ref().and_then(|u| u.username.as_deref()))
+				.unwrap_or(UNKNOWN_ARTIST)
+				.to_owned(),
+			track_count: self.track_count.unwrap_or(self.tracks.len()),
+			duration_secs: sanitize_duration_secs(self.duration.unwrap_or_default() as f64 / 1000.0),
+			is_album: self.is_album == Some(true),
+			artwork_url,
+		})
+	}
+}
+
+/// Returns `true` for the address of an image someone uploaded, not SoundCloud's placeholder.
+fn is_custom_image(url: &str) -> bool {
+	url.starts_with("https://") && !url.contains("default_avatar")
 }
 
 /// A track of the API.
@@ -272,7 +473,7 @@ impl ApiTrack {
 		let artwork_url = [self.artwork_url.as_deref(), user.and_then(|u| u.avatar_url.as_deref())]
 			.into_iter()
 			.flatten()
-			.find(|url| url.starts_with("https://") && !url.contains("default_avatar"))
+			.find(|url| is_custom_image(url))
 			.map(str::to_owned);
 		let transcodings = self.media.as_ref().map_or(&[][..], |m| &m.transcodings);
 		let playable_kinds: Vec<&Transcoding> = transcodings.iter().filter(|t| t.stream_kind().is_some()).collect();
@@ -508,6 +709,81 @@ pub(super) mod tests {
 		let resolved: Resolved = serde_json::from_str(TRACK_JSON).unwrap();
 		assert_eq!(resolved.kind, "track");
 		assert_eq!(resolved.track.id, 293);
+		assert_eq!(resolved.to_account(), None, "a track is no account");
+	}
+
+	#[test]
+	fn resolved_profiles_are_accounts() {
+		let resolved: Resolved = serde_json::from_str(
+			r#"{"kind":"user","id":183,"username":"Forss","permalink_url":"https://soundcloud.com/forss",
+			"avatar_url":"https://i1.sndcdn.com/avatars-1-large.jpg","likes_count":288}"#,
+		)
+		.unwrap();
+		assert_eq!(
+			resolved.to_account(),
+			Some(SoundCloudAccount {
+				id: 183,
+				username: "Forss".to_owned(),
+				url: "https://soundcloud.com/forss".to_owned(),
+				avatar_url: Some("https://i1.sndcdn.com/avatars-1-large.jpg".to_owned()),
+			})
+		);
+		let placeholder: Resolved = serde_json::from_str(
+			r#"{"kind":"user","id":5,"username":"x","avatar_url":"https://a1.sndcdn.com/images/default_avatar_large.png"}"#,
+		)
+		.unwrap();
+		assert_eq!(placeholder.to_account().unwrap().avatar_url, None);
+	}
+
+	#[test]
+	fn liked_tracks_and_playlists_are_read_from_their_pages() {
+		let json = format!(
+			r#"{{"collection":[{{"created_at":"2020-01-01T00:00:00Z","kind":"like","track":{TRACK_JSON}}},
+			{{"kind":"like","track":null}}],
+			"next_href":"https://api-v2.soundcloud.com/users/183/track_likes?offset=x&limit=200"}}"#
+		);
+		let page: Collection<TrackLike> = serde_json::from_str(&json).unwrap();
+		assert_eq!(page.collection.len(), 2);
+		assert!(page.next_href.is_some());
+		let tracks: Vec<SoundCloudTrack> = page
+			.collection
+			.iter()
+			.filter_map(|like| like.track.as_ref()?.to_soundcloud_track())
+			.collect();
+		assert_eq!(
+			tracks.iter().map(|t| t.id).collect::<Vec<_>>(),
+			[293],
+			"removed tracks are skipped"
+		);
+
+		let own: ApiPlaylist = serde_json::from_str(&format!(
+			r#"{{"kind":"playlist","id":9,"title":"Set","artwork_url":null,"duration":61000,"track_count":2,
+			"is_album":true,"user":{{"username":"Forss"}},"permalink_url":"https://soundcloud.com/forss/sets/set",
+			"tracks":[{TRACK_JSON},{{"id":77,"kind":"track"}}]}}"#
+		))
+		.unwrap();
+		let playlist = own.to_soundcloud_playlist().unwrap();
+		assert_eq!(playlist.title, "Set");
+		assert_eq!(playlist.owner, "Forss");
+		assert_eq!((playlist.track_count, playlist.is_album), (2, true));
+		assert!((playlist.duration_secs - 61.0).abs() < 1e-9);
+		assert_eq!(
+			playlist.cover_url().as_deref(),
+			Some("https://i1.sndcdn.com/artworks-000067273316-smsiqx-t500x500.jpg"),
+			"the first track's artwork stands in for missing artwork"
+		);
+
+		let liked: PlaylistLike = serde_json::from_str(
+			r#"{"kind":"like","playlist":{"id":10,"title":"Liked","track_count":50,
+			"artwork_url":"https://i1.sndcdn.com/artworks-2-large.jpg","user":{"username":"Other"}}}"#,
+		)
+		.unwrap();
+		let liked = liked.playlist.unwrap().to_soundcloud_playlist().unwrap();
+		assert_eq!((liked.track_count, liked.is_album), (50, false));
+		assert_eq!(
+			liked.cover_url().as_deref(),
+			Some("https://i1.sndcdn.com/artworks-2-t500x500.jpg")
+		);
 	}
 
 	/// Run with `cargo test -- --ignored soundcloud_catalog` to check against the live service.
@@ -517,10 +793,29 @@ pub(super) mod tests {
 		let catalog = SoundCloudCatalog::new();
 		let found = catalog.search("forss flickermood").unwrap();
 		assert!(found.iter().any(|t| t.id == 293 && t.playable), "{found:?}");
-		let opened = catalog.open_url("https://soundcloud.com/forss/flickermood").unwrap();
+		let Opened::Tracks(opened) = catalog.open_url("https://soundcloud.com/forss/flickermood").unwrap() else {
+			panic!("a track address opens tracks");
+		};
 		assert_eq!(opened.iter().map(|t| t.id).collect::<Vec<_>>(), [293]);
-		let playlist = catalog.open_url("https://soundcloud.com/forss/sets/soulhack").unwrap();
+		let Opened::Tracks(playlist) = catalog.open_url("https://soundcloud.com/forss/sets/soulhack").unwrap() else {
+			panic!("a playlist address opens tracks");
+		};
 		assert!(playlist.len() > 5, "later tracks are completed: {}", playlist.len());
 		assert!(catalog.artwork(&opened[0]).unwrap().is_some());
+
+		let Opened::Account(account) = catalog.open_url("https://soundcloud.com/forss").unwrap() else {
+			panic!("a profile address opens the account");
+		};
+		assert_eq!((account.id, account.username.as_str()), (183, "Forss"));
+		let likes = catalog.liked_tracks(account.id).unwrap();
+		assert!(likes.len() > 150, "later pages are read: {}", likes.len());
+		let playlists = catalog.playlists(account.id).unwrap();
+		assert!(
+			!playlists.own.is_empty() && !playlists.liked.is_empty(),
+			"{playlists:?}"
+		);
+		let (summary, tracks) = catalog.playlist(playlists.liked[0].id).unwrap();
+		assert_eq!(summary.id, playlists.liked[0].id);
+		assert!(tracks.len() > 5 && tracks.iter().all(|t| !t.title.is_empty()));
 	}
 }

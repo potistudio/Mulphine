@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 
 use super::app::{Modal, Route, use_ctx};
 use super::icons;
-use super::soundcloud::SoundCloudPage;
+use super::soundcloud::{SoundCloudPage, SoundCloudPlaylistPage};
 use super::virtual_rows::{VirtualRowGroup, use_virtual_rows};
 use super::widgets::{
 	ArtistArtwork, Artwork, ImportButton, ImportKind, PlaylistSlot, RowLead, TRACK_ROW_HEIGHT, TrackListHeader,
@@ -64,7 +64,10 @@ pub fn Content() -> Element {
 			div { class: "view",
 				if !query.is_empty() {
 					SearchResults {}
-				} else if library_empty() && !matches!(route, Route::PlaylistDetail(_) | Route::SoundCloud) {
+				} else if library_empty() && !matches!(
+					route,
+					Route::PlaylistDetail(_) | Route::SoundCloud | Route::SoundCloudPlaylist(_)
+				) {
 					EmptyLibrary {}
 				} else {
 					{
@@ -89,6 +92,9 @@ pub fn Content() -> Element {
 							},
 							Route::SoundCloud => rsx! {
 								SoundCloudPage {}
+							},
+							Route::SoundCloudPlaylist(id) => rsx! {
+								SoundCloudPlaylistPage { id }
 							},
 						}
 					}

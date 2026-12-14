@@ -70,6 +70,9 @@ pub(super) struct Collection<T> {
 	// A plain `default` would require `T: Default`.
 	#[serde(default = "Vec::new")]
 	pub(super) collection: Vec<T>,
+	/// Address of the next page, if there is one.
+	#[serde(default)]
+	pub(super) next_href: Option<String>,
 }
 
 /// Fetches the client id of the web app from one of [`SITE_PAGES`].

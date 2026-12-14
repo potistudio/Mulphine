@@ -16,8 +16,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-	ArtistImage, ArtworkAsset, ArtworkId, PlaybackQueue, Playlist, SortField, SortOrder, ThemeMode, Track, TrackId,
-	artist_key, now_epoch_secs, sanitize_duration_secs,
+	ArtistImage, ArtworkAsset, ArtworkId, PlaybackQueue, Playlist, SortField, SortOrder, SoundCloudAccount, ThemeMode,
+	Track, TrackId, artist_key, now_epoch_secs, sanitize_duration_secs,
 };
 
 /// Version of the [`PersistedState`] layout written by this build.
@@ -55,6 +55,9 @@ pub struct PersistedState {
 	pub muted: bool,
 	pub sort_field: SortField,
 	pub sort_order: SortOrder,
+	/// The SoundCloud account whose likes and playlists are shown.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub soundcloud_account: Option<SoundCloudAccount>,
 }
 
 impl Default for PersistedState {
@@ -70,6 +73,7 @@ impl Default for PersistedState {
 			muted: false,
 			sort_field: SortField::default(),
 			sort_order: SortOrder::default(),
+			soundcloud_account: None,
 		}
 	}
 }
