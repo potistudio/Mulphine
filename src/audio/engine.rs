@@ -4,9 +4,10 @@
 //! lifetime. The rest of the application talks to the worker through an [`AudioEngine`] handle,
 //! which sends [`AudioCommand`]s over a channel and reads the latest [`AudioSnapshot`].
 //!
-//! Streamed tracks ([`AudioSource::SoundCloud`]) are first downloaded to a local file by a
-//! [`StreamFetcher`] on a thread of their own, so commands keep working meanwhile; the snapshot
-//! reports [`AudioSnapshot::is_buffering`] until the file is ready.
+//! Streamed tracks ([`AudioSource::SoundCloud`]) are downloaded to a local file by a
+//! [`StreamFetcher`] on a thread of their own, so commands keep working meanwhile. They start
+//! playing once a few seconds of them are downloaded, and pause whenever playback catches up with
+//! the download; the snapshot reports [`AudioSnapshot::is_buffering`] while they wait.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -21,12 +22,17 @@ use std::time::Duration;
 use lofty::config::ParseOptions;
 use lofty::file::AudioFile;
 use lofty::probe::Probe;
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 
+use super::stream::{GrowingFile, StreamFetcher, StreamProgress};
 use crate::domain::TrackId;
 
 /// How often the worker refreshes the snapshot when no command arrives.
 const TICK_INTERVAL: Duration = Duration::from_millis(50);
+/// Audio of a stream downloaded ahead of the playback position before it plays.
+const STREAM_AHEAD: Duration = Duration::from_secs(6);
+/// A playing stream waits for its download once less than this is downloaded ahead of it.
+const STREAM_LOW: Duration = Duration::from_secs(2);
 
 /// Where the audio of a loaded track comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,15 +41,6 @@ pub enum AudioSource {
 	File(PathBuf),
 	/// A SoundCloud track, by SoundCloud's id. It is downloaded by the engine's [`StreamFetcher`].
 	SoundCloud(u64),
-}
-
-/// Downloads streamed tracks ([`AudioSource::SoundCloud`]) to local files.
-pub trait StreamFetcher: Send + Sync {
-	/// Blocks until the audio of `source` is in a local file, and returns that file.
-	///
-	/// May stop early with an error once `cancelled` is set: the track was replaced meanwhile.
-	/// Errors are shown to the user as they are.
-	fn fetch(&self, source: &AudioSource, cancelled: &AtomicBool) -> Result<PathBuf, String>;
 }
 
 /// A request for the audio worker.
@@ -63,7 +60,7 @@ pub enum AudioCommand {
 	},
 	/// Starts downloading a stream that will probably be loaded next, so that it starts at once.
 	/// A later [`AudioCommand::LoadAndPlay`] of it takes the download over. Replaces the previous
-	/// prefetch; files are ignored.
+	/// prefetch; files are ignored. Waits while the loaded stream is still downloading.
 	Prefetch(AudioSource),
 	/// Resumes playback of the loaded track (restarting it if it already finished).
 	Play,
@@ -318,7 +315,9 @@ struct Output {
 /// The download of a streamed track, running on a thread of its own.
 struct Fetch {
 	result: Receiver<Result<PathBuf, String>>,
-	/// Where playback starts once the file is ready.
+	/// The part downloaded so far, which can be played already.
+	progress: Arc<StreamProgress>,
+	/// Where playback starts once enough is downloaded.
 	start: Duration,
 	cancelled: Arc<AtomicBool>,
 }
@@ -351,8 +350,13 @@ struct Loaded {
 	/// Present while audio output is available. A fresh player is created for every load so that
 	/// `get_pos()` restarts at zero (it keeps growing after the end of a reused player).
 	sink: Option<Player>,
-	/// Present while a stream is being downloaded. There is no sink until it finishes.
+	/// Present while a stream is being downloaded. There is no sink until enough of it is there.
 	fetch: Option<Fetch>,
+	/// The sink reads a download that was not complete when it opened. Such a sink cannot seek
+	/// backward, so seeks open a new one.
+	growing: bool,
+	/// The sink is held paused until more of its download arrives.
+	stalled: bool,
 	paused: bool,
 	finished: bool,
 }
@@ -372,6 +376,9 @@ struct Worker {
 	fetcher: Option<Arc<dyn StreamFetcher>>,
 	/// The stream downloaded ahead of its load ([`AudioCommand::Prefetch`]).
 	prefetch: Option<(AudioSource, Fetch)>,
+	/// A prefetch that waits for the loaded stream to finish downloading, so that it does not slow
+	/// that download down.
+	deferred_prefetch: Option<AudioSource>,
 	loaded: Option<Loaded>,
 	next_playback_id: u64,
 	volume: f32,
@@ -401,6 +408,7 @@ impl Worker {
 			output,
 			fetcher,
 			prefetch: None,
+			deferred_prefetch: None,
 			loaded: None,
 			next_playback_id: 1,
 			volume: 1.0,
@@ -565,7 +573,9 @@ impl Worker {
 			return;
 		}
 		loaded.paused = false;
-		if let Some(sink) = &loaded.sink {
+		if let Some(sink) = &loaded.sink
+			&& !loaded.stalled
+		{
 			sink.play();
 		}
 	}
@@ -578,8 +588,13 @@ impl Worker {
 		self.finished_event = None;
 		let position = loaded.duration.map_or(position, |d| position.min(d));
 		if let Some(fetch) = loaded.fetch.as_mut() {
-			// Playback starts there once the download finishes.
+			// Playback starts there once enough is downloaded.
 			fetch.start = position;
+			if let Some(sink) = loaded.sink.take() {
+				sink.stop();
+			}
+			loaded.growing = false;
+			loaded.stalled = false;
 			return;
 		}
 		if loaded.finished {
@@ -592,6 +607,24 @@ impl Worker {
 				duration: loaded.duration,
 			};
 			self.load(request);
+			return;
+		}
+		if loaded.growing
+			&& let AudioSource::File(path) = &loaded.source
+		{
+			// The download is complete by now: play the whole file from there.
+			let (path, paused) = (path.clone(), loaded.paused);
+			match self.open_player(&path, position, paused) {
+				Ok(sink) => {
+					if let Some(loaded) = self.loaded.as_mut() {
+						if let Some(old) = std::mem::replace(&mut loaded.sink, sink) {
+							old.stop();
+						}
+						loaded.growing = false;
+					}
+				}
+				Err(message) => self.last_error = Some(message),
+			}
 			return;
 		}
 		if let Some(sink) = &loaded.sink
@@ -615,6 +648,7 @@ impl Worker {
 			sink.stop();
 		}
 		self.finished_event = None;
+		self.deferred_prefetch = None;
 		let playback_id = self.next_playback_id;
 		self.next_playback_id = self.next_playback_id.saturating_add(1);
 
@@ -646,6 +680,8 @@ impl Worker {
 							duration,
 							sink: None,
 							fetch: Some(fetch),
+							growing: false,
+							stalled: false,
 							paused,
 							finished: false,
 						});
@@ -677,6 +713,8 @@ impl Worker {
 					playback_id,
 					sink,
 					fetch: None,
+					growing: false,
+					stalled: false,
 					paused,
 					finished: false,
 				});
@@ -710,6 +748,10 @@ impl Worker {
 		{
 			return;
 		}
+		if self.loaded.as_ref().is_some_and(|l| l.fetch.is_some()) {
+			self.deferred_prefetch = Some(source);
+			return;
+		}
 		// Replacing an earlier prefetch cancels it.
 		self.prefetch = self
 			.start_fetch(&source, Duration::ZERO)
@@ -741,51 +783,145 @@ impl Worker {
 			.clone()
 			.ok_or_else(|| "この曲はストリーミング再生に対応していません".to_owned())?;
 		let (sender, result) = mpsc::channel();
+		let progress = Arc::new(StreamProgress::default());
 		let cancelled = Arc::new(AtomicBool::new(false));
-		let thread_cancelled = Arc::clone(&cancelled);
+		let (thread_progress, thread_cancelled) = (Arc::clone(&progress), Arc::clone(&cancelled));
 		let thread_source = source.clone();
 		thread::Builder::new()
 			.name("mulphine-stream".to_owned())
 			.spawn(move || {
-				// The worker may have moved on; then nobody waits for the result.
-				let _ = sender.send(fetcher.fetch(&thread_source, &thread_cancelled));
+				let result = catch_unwind(AssertUnwindSafe(|| {
+					fetcher.fetch(&thread_source, &thread_progress, &thread_cancelled)
+				}))
+				.unwrap_or_else(|_| Err("曲をダウンロードできませんでした".to_owned()));
+				// The worker learns the result before a player reading the download sees its end, so
+				// that a failure is not taken for the end of the track. The worker may have moved
+				// on; then nobody waits for the result.
+				let _ = sender.send(result.clone());
+				thread_progress.finish(result.map(drop));
 			})
 			.map_err(|err| format!("曲のダウンロードを開始できませんでした: {err}"))?;
 		Ok(Fetch {
 			result,
+			progress,
 			start,
 			cancelled,
 		})
 	}
 
-	/// Starts the loaded stream once its download finished, or reports its failure.
+	/// Follows the download of the loaded stream: starts playing it once enough is there, holds it
+	/// while playback catches up with the download, and reports its failure.
 	fn poll_fetch(&mut self) {
+		let Some(fetch) = self.loaded.as_ref().and_then(|l| l.fetch.as_ref()) else {
+			return;
+		};
+		match fetch.result.try_recv() {
+			Ok(Ok(path)) => self.finish_fetch(path),
+			Ok(Err(message)) => self.fail_fetch(message),
+			Err(TryRecvError::Disconnected) => self.fail_fetch("曲をダウンロードできませんでした".to_owned()),
+			Err(TryRecvError::Empty) => self.follow_download(),
+		}
+	}
+
+	fn fail_fetch(&mut self, message: String) {
+		if let Some(loaded) = self.loaded.take() {
+			if let Some(sink) = loaded.sink {
+				sink.stop();
+			}
+			self.fail_load(loaded.track_id, loaded.playback_id, message);
+		}
+	}
+
+	/// The loaded stream is downloaded to `path`.
+	fn finish_fetch(&mut self, path: PathBuf) {
+		let Some(loaded) = self.loaded.as_mut() else {
+			return;
+		};
+		let Some(fetch) = loaded.fetch.take() else {
+			return;
+		};
+		if loaded.duration.is_none() {
+			loaded.duration = probe_duration(&path);
+		}
+		loaded.source = AudioSource::File(path.clone());
+		if let Some(sink) = &loaded.sink {
+			// It already plays the download, which now runs to the end.
+			if std::mem::take(&mut loaded.stalled) && !loaded.paused {
+				sink.play();
+			}
+		} else {
+			let paused = loaded.paused;
+			match self.open_player(&path, fetch.start, paused) {
+				Ok(sink) => {
+					if let Some(loaded) = self.loaded.as_mut() {
+						loaded.sink = sink;
+					}
+				}
+				Err(message) => self.fail_fetch(message),
+			}
+		}
+		drop(fetch);
+		if let Some(source) = self.deferred_prefetch.take() {
+			self.prefetch(source);
+		}
+	}
+
+	/// Starts or holds the loaded stream depending on how much of it is downloaded.
+	fn follow_download(&mut self) {
+		if self.output.is_none() {
+			// Nothing would play the download; it is opened once complete.
+			return;
+		}
 		let Some(loaded) = self.loaded.as_mut() else {
 			return;
 		};
 		let Some(fetch) = loaded.fetch.as_ref() else {
 			return;
 		};
-		let result = match fetch.result.try_recv() {
-			Ok(result) => result,
-			Err(TryRecvError::Empty) => return,
-			Err(TryRecvError::Disconnected) => Err("曲をダウンロードできませんでした".to_owned()),
+		let Some((file, buffered)) = fetch.progress.buffered() else {
+			return;
 		};
-		let start = fetch.start;
-		let (track_id, playback_id, paused) = (loaded.track_id, loaded.playback_id, loaded.paused);
-		let opened = result.and_then(|path| self.open_player(&path, start, paused).map(|sink| (path, sink)));
-		match opened {
-			Ok((path, sink)) => {
+		let duration = loaded.duration;
+		// Close to the end, the rest arrives with the end of the download.
+		let ahead = move |position: Duration| {
+			let wanted = position.saturating_add(STREAM_AHEAD);
+			duration.map_or(wanted, |d| wanted.min(d)) <= buffered
+		};
+		match &loaded.sink {
+			None => {
+				if !ahead(fetch.start) {
+					return;
+				}
+				let (start, paused) = (fetch.start, loaded.paused);
+				let reader = GrowingFile::open(&file, Arc::clone(&fetch.progress), Arc::clone(&fetch.cancelled));
+				let decoder = reader.map_err(|err| err.to_string()).and_then(|reader| {
+					Decoder::builder()
+						.with_data(reader)
+						.build()
+						.map_err(|err| err.to_string())
+				});
+				// Without a decodable start, the track plays once the download is complete.
+				let Ok(decoder) = decoder else {
+					return;
+				};
+				let sink = self.start_player(decoder, start, paused);
 				if let Some(loaded) = self.loaded.as_mut() {
-					if loaded.duration.is_none() {
-						loaded.duration = probe_duration(&path);
-					}
-					loaded.source = AudioSource::File(path);
 					loaded.sink = sink;
-					loaded.fetch = None;
+					loaded.growing = true;
 				}
 			}
-			Err(message) => self.fail_load(track_id, playback_id, message),
+			Some(sink) => {
+				let position = sink.get_pos();
+				if !loaded.stalled && buffered < position.saturating_add(STREAM_LOW) {
+					loaded.stalled = true;
+					sink.pause();
+				} else if loaded.stalled && ahead(position) {
+					loaded.stalled = false;
+					if !loaded.paused {
+						sink.play();
+					}
+				}
+			}
 		}
 	}
 
@@ -793,6 +929,12 @@ impl Worker {
 	/// player without audio output.
 	fn open_player(&mut self, path: &Path, start: Duration, paused: bool) -> Result<Option<Player>, String> {
 		let source = open_source(path)?;
+		Ok(self.start_player(source, start, paused))
+	}
+
+	/// Plays `source` in a new player that starts at `start`, paused when `paused`. There is no
+	/// player without audio output.
+	fn start_player(&mut self, source: impl Source + Send + 'static, start: Duration, paused: bool) -> Option<Player> {
 		let sink = self
 			.output
 			.as_ref()
@@ -812,7 +954,7 @@ impl Worker {
 				sink.play();
 			}
 		}
-		Ok(sink)
+		sink
 	}
 
 	/// Marks the loaded track as finished, exactly once, when its sink runs dry.
@@ -837,7 +979,11 @@ impl Worker {
 		let duration_secs = loaded.and_then(|l| l.duration).map(|d| d.as_secs_f64());
 		let position_secs = match loaded {
 			Some(l) if l.finished => duration_secs.unwrap_or(0.0),
-			Some(Loaded { fetch: Some(fetch), .. }) => fetch.start.as_secs_f64(),
+			Some(Loaded {
+				fetch: Some(fetch),
+				sink: None,
+				..
+			}) => fetch.start.as_secs_f64(),
 			Some(l) => {
 				let pos = l.sink.as_ref().map_or(0.0, |s| s.get_pos().as_secs_f64());
 				duration_secs.map_or(pos, |d| pos.min(d))
@@ -847,7 +993,7 @@ impl Worker {
 		AudioSnapshot {
 			is_playing: loaded.is_some_and(|l| l.sink.is_some() && !l.paused && !l.finished),
 			is_paused: loaded.is_some_and(|l| l.paused && !l.finished),
-			is_buffering: loaded.is_some_and(|l| l.fetch.is_some()),
+			is_buffering: loaded.is_some_and(|l| l.fetch.is_some() && (l.sink.is_none() || l.stalled)),
 			position_secs,
 			duration_secs,
 			current_track_id: loaded.map(|l| l.track_id),
@@ -1051,7 +1197,12 @@ mod tests {
 	}
 
 	impl StreamFetcher for FakeFetcher {
-		fn fetch(&self, source: &AudioSource, cancelled: &AtomicBool) -> Result<PathBuf, String> {
+		fn fetch(
+			&self,
+			source: &AudioSource,
+			_progress: &StreamProgress,
+			cancelled: &AtomicBool,
+		) -> Result<PathBuf, String> {
 			assert_eq!(*source, AudioSource::SoundCloud(7));
 			self.calls.fetch_add(1, Ordering::Relaxed);
 			let released = self
@@ -1175,6 +1326,94 @@ mod tests {
 		let snapshot = wait_for(&engine, |s| s.current_track_id.is_some());
 		assert!(!snapshot.is_buffering, "no download is waited for");
 		assert_eq!(calls(), 2);
+	}
+
+	/// Fetcher that writes the first [`Self::AT_ONCE_SECS`] of a WAV file at once, and the rest on
+	/// [`Self::release`].
+	struct GrowingFetcher {
+		wav: PathBuf,
+		released: Mutex<bool>,
+		ready: std::sync::Condvar,
+	}
+
+	impl GrowingFetcher {
+		const AT_ONCE_SECS: u64 = 8;
+
+		fn release(&self) {
+			*lock(&self.released) = true;
+			self.ready.notify_all();
+		}
+	}
+
+	impl StreamFetcher for GrowingFetcher {
+		fn fetch(
+			&self,
+			_source: &AudioSource,
+			progress: &StreamProgress,
+			_cancelled: &AtomicBool,
+		) -> Result<PathBuf, String> {
+			let bytes = std::fs::read(&self.wav).unwrap();
+			// The header, then 8000 samples of two bytes a second (see `write_test_wav`).
+			let head = 44 + Self::AT_ONCE_SECS as usize * 16_000;
+			let part = self.wav.with_extension("part");
+			std::fs::write(&part, &bytes[..head]).unwrap();
+			progress.advance(&part, head as u64, Self::AT_ONCE_SECS as f64);
+			drop(
+				self.ready
+					.wait_while(lock(&self.released), |released| !*released)
+					.unwrap_or_else(PoisonError::into_inner),
+			);
+			let mut file = File::options().append(true).open(&part).unwrap();
+			std::io::Write::write_all(&mut file, &bytes[head..]).unwrap();
+			let path = self.wav.with_extension("stream.wav");
+			std::fs::rename(&part, &path).unwrap();
+			Ok(path)
+		}
+	}
+
+	/// Needs an audio output device: passes without checking anything when there is none.
+	#[test]
+	fn streams_play_while_they_download() {
+		let dir = tempfile::tempdir().unwrap();
+		let wav = dir.path().join("tone.wav");
+		write_test_wav(&wav, 10.0);
+		let fetcher = Arc::new(GrowingFetcher {
+			wav,
+			released: Mutex::new(false),
+			ready: std::sync::Condvar::new(),
+		});
+		let engine = AudioEngine::with_streams(fetcher.clone());
+		if !wait_for(&engine, |s| s.audio_available).audio_available {
+			fetcher.release();
+			return;
+		}
+		engine.send(AudioCommand::SetMuted(true));
+		engine.send(AudioCommand::LoadAndPlay {
+			source: AudioSource::SoundCloud(7),
+			track_id: TrackId::random(),
+			paused: false,
+			start_pos: None,
+			duration: Some(Duration::from_secs(10)),
+		});
+		let snapshot = wait_for(&engine, |s| s.is_playing && s.position_secs > 0.0);
+		assert!(
+			snapshot.is_playing && !snapshot.is_buffering,
+			"plays before the download ends"
+		);
+
+		fetcher.release();
+		thread::sleep(Duration::from_millis(200));
+		// The player read the download as it grew; seeking back plays the complete file.
+		engine.send(AudioCommand::Seek(Duration::from_secs(3)));
+		let snapshot = wait_for(&engine, |s| (3.0..5.0).contains(&s.position_secs));
+		assert!(
+			(3.0..5.0).contains(&snapshot.position_secs),
+			"{}",
+			snapshot.position_secs
+		);
+		assert!(snapshot.is_playing && !snapshot.is_buffering);
+		assert_eq!(snapshot.last_error, None);
+		assert_eq!(snapshot.finished_track_event, None);
 	}
 
 	#[test]

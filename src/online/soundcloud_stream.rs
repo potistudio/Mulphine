@@ -1,9 +1,10 @@
 //! Downloads the audio of SoundCloud tracks for the audio engine, and keeps it in a cache.
 //!
 //! SoundCloud streams most tracks only as HLS: a playlist of short segments that form one file
-//! (fragmented MP4 with AAC, or MP3) when joined. The whole track is downloaded before it plays,
-//! with a few segments at a time, and kept in the cache folder so that it plays at once next
-//! time. The cache keeps the most recently played tracks up to [`MAX_CACHE_BYTES`].
+//! (fragmented MP4 with AAC, or MP3) when joined. The segments are downloaded a few at a time and
+//! written in order, and the part written so far is reported to the engine, which plays it while
+//! the rest arrives. The file stays in the cache folder so that it plays at once next time; the
+//! cache keeps the most recently played tracks up to [`MAX_CACHE_BYTES`].
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -18,7 +19,7 @@ use serde::Deserialize;
 use super::client::{Http, LookupError};
 use super::soundcloud_api::{self, MAX_RESPONSE_BYTES};
 use super::soundcloud_catalog::{ApiTrack, Codec, StreamKind, Transcoding};
-use crate::audio::{AudioSource, StreamFetcher};
+use crate::audio::{AudioSource, StreamFetcher, StreamProgress};
 
 /// Most bytes the cache keeps. Older tracks are deleted beyond it.
 pub const MAX_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -64,7 +65,7 @@ impl SoundCloudStreams {
 	}
 
 	/// Downloads track `id` into the cache and returns its file.
-	fn download(&self, id: u64, cancelled: &AtomicBool) -> Result<PathBuf, String> {
+	fn download(&self, id: u64, progress: &StreamProgress, cancelled: &AtomicBool) -> Result<PathBuf, String> {
 		let track: ApiTrack = soundcloud_api::api(&self.http, &format!("tracks/{id}"), &[]).map_err(describe)?;
 		let transcodings = track.media.as_ref().map_or(&[][..], |media| &media.transcodings);
 		let transcoding = best_transcoding(transcodings)
@@ -87,7 +88,7 @@ impl SoundCloudStreams {
 			.join(format!("{id}.{}-{sequence}.{PART_EXTENSION}", std::process::id()));
 		let written = match kind {
 			StreamKind::Progressive => self.write_progressive(&stream.url, &part),
-			StreamKind::Hls => self.write_hls(&stream.url, &part, cancelled),
+			StreamKind::Hls => self.write_hls(&stream.url, &part, progress, cancelled),
 		};
 		let path = self.dir.join(format!("{id}.{}", codec.extension()));
 		let result = written.and_then(|()| fs::rename(&part, &path).map_err(|err| cache_error(&err)));
@@ -104,23 +105,39 @@ impl SoundCloudStreams {
 		fs::write(part, bytes).map_err(|err| cache_error(&err))
 	}
 
-	fn write_hls(&self, url: &str, part: &Path, cancelled: &AtomicBool) -> Result<(), String> {
+	/// Writes the segments of the HLS playlist at `url` to `part`, reporting each to `progress`.
+	fn write_hls(
+		&self,
+		url: &str,
+		part: &Path,
+		progress: &StreamProgress,
+		cancelled: &AtomicBool,
+	) -> Result<(), String> {
 		let text = self.http.get(url, &[], MAX_RESPONSE_BYTES).map_err(describe)?;
 		let playlist = parse_media_playlist(&String::from_utf8_lossy(&text), url)?;
 		let mut file = BufWriter::new(File::create(part).map_err(|err| cache_error(&err))?);
-		let urls: Vec<&str> = playlist
+		// The init section holds no audio.
+		let items: Vec<(&str, f64)> = playlist
 			.init
 			.iter()
-			.chain(&playlist.segments)
-			.map(String::as_str)
+			.map(|init| (init.as_str(), 0.0))
+			.chain(playlist.segments.iter().map(|s| (s.url.as_str(), s.seconds)))
 			.collect();
+		let (mut bytes, mut seconds) = (0_u64, 0.0);
 		download_in_order(
-			&urls,
+			&items,
 			cancelled,
-			|index| self.http.get(urls[index], &[], MAX_SEGMENT_BYTES),
-			|bytes| file.write_all(bytes).map_err(|err| cache_error(&err)),
-		)?;
-		file.flush().map_err(|err| cache_error(&err))
+			|index| self.http.get(items[index].0, &[], MAX_SEGMENT_BYTES),
+			|index, data| {
+				file.write_all(data)
+					.and_then(|()| file.flush())
+					.map_err(|err| cache_error(&err))?;
+				bytes += data.len() as u64;
+				seconds += items[index].1;
+				progress.advance(part, bytes, seconds);
+				Ok(())
+			},
+		)
 	}
 
 	/// Deletes the least recently played tracks beyond the size limit, and partial downloads left
@@ -160,7 +177,12 @@ impl SoundCloudStreams {
 }
 
 impl StreamFetcher for SoundCloudStreams {
-	fn fetch(&self, source: &AudioSource, cancelled: &AtomicBool) -> Result<PathBuf, String> {
+	fn fetch(
+		&self,
+		source: &AudioSource,
+		progress: &StreamProgress,
+		cancelled: &AtomicBool,
+	) -> Result<PathBuf, String> {
 		let AudioSource::SoundCloud(id) = *source else {
 			return Err("この曲はストリーミング再生に対応していません".to_owned());
 		};
@@ -171,7 +193,7 @@ impl StreamFetcher for SoundCloudStreams {
 			}
 			return Ok(path);
 		}
-		self.download(id, cancelled)
+		self.download(id, progress, cancelled)
 	}
 }
 
@@ -210,7 +232,15 @@ fn cache_error(err: &io::Error) -> String {
 struct MediaPlaylist {
 	/// The initialization section (`EXT-X-MAP`) that precedes the segments.
 	init: Option<String>,
-	segments: Vec<String>,
+	segments: Vec<Segment>,
+}
+
+/// A media segment of an HLS playlist.
+#[derive(Clone, Debug, PartialEq)]
+struct Segment {
+	url: String,
+	/// Seconds of audio in it (`EXTINF`), zero when unknown.
+	seconds: f64,
 }
 
 /// Reads an HLS media playlist fetched from `base`.
@@ -218,8 +248,16 @@ struct MediaPlaylist {
 /// Fails for encrypted segments and for a playlist of playlists, which the player cannot use.
 fn parse_media_playlist(text: &str, base: &str) -> Result<MediaPlaylist, String> {
 	let mut playlist = MediaPlaylist::default();
+	let mut seconds = 0.0;
 	for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-		if let Some(attributes) = line.strip_prefix("#EXT-X-MAP:") {
+		if let Some(info) = line.strip_prefix("#EXTINF:") {
+			let duration = info.split(',').next().unwrap_or_default().trim();
+			seconds = duration
+				.parse::<f64>()
+				.ok()
+				.filter(|s| s.is_finite() && *s > 0.0)
+				.unwrap_or(0.0);
+		} else if let Some(attributes) = line.strip_prefix("#EXT-X-MAP:") {
 			playlist.init = attribute(attributes, "URI").map(|uri| resolve_url(base, &uri));
 		} else if let Some(attributes) = line.strip_prefix("#EXT-X-KEY:") {
 			if attribute(attributes, "METHOD").is_some_and(|method| method != "NONE") {
@@ -228,7 +266,10 @@ fn parse_media_playlist(text: &str, base: &str) -> Result<MediaPlaylist, String>
 		} else if line.starts_with("#EXT-X-STREAM-INF") {
 			return Err("SoundCloud から予期しない形式の曲が届きました".to_owned());
 		} else if !line.starts_with('#') {
-			playlist.segments.push(resolve_url(base, line));
+			playlist.segments.push(Segment {
+				url: resolve_url(base, line),
+				seconds: std::mem::take(&mut seconds),
+			});
 		}
 	}
 	if playlist.segments.is_empty() {
@@ -298,14 +339,15 @@ struct Progress<E> {
 	stopped: bool,
 }
 
-/// Downloads `items` with [`PARALLEL_SEGMENTS`] threads and hands them to `write` in order.
+/// Downloads `items` with [`PARALLEL_SEGMENTS`] threads and hands them to `write` in order, with
+/// their index.
 ///
 /// Stops at the first error, or with an error once `cancelled` is set.
 fn download_in_order<T: Sync>(
 	items: &[T],
 	cancelled: &AtomicBool,
 	get: impl Fn(usize) -> Result<Vec<u8>, LookupError> + Sync,
-	mut write: impl FnMut(&[u8]) -> Result<(), String>,
+	mut write: impl FnMut(usize, &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
 	let progress = Mutex::new(Progress {
 		next: 0,
@@ -372,7 +414,7 @@ fn download_in_order<T: Sync>(
 					state.done.remove(&index).unwrap_or_default()
 				};
 				changed.notify_all();
-				write(&bytes)?;
+				write(index, &bytes)?;
 			}
 			Ok(())
 		})();
@@ -403,14 +445,36 @@ mod tests {
 		assert_eq!(
 			playlist.segments,
 			[
-				"https://cdn.example.com/aac_160k/abc/data000.m4s?expires=1",
-				"https://cdn.example.com/aac_160k/abc/data001.m4s?expires=1",
+				Segment {
+					url: "https://cdn.example.com/aac_160k/abc/data000.m4s?expires=1".to_owned(),
+					seconds: 10.0,
+				},
+				Segment {
+					url: "https://cdn.example.com/aac_160k/abc/data001.m4s?expires=1".to_owned(),
+					seconds: 3.8,
+				},
 			]
 		);
 
-		let mp3 = parse_media_playlist("#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:10,\n/media/0.mp3\n", BASE).unwrap();
+		let mp3 = parse_media_playlist(
+			"#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:10,\n/media/0.mp3\nno-info.mp3\n",
+			BASE,
+		)
+		.unwrap();
 		assert_eq!(mp3.init, None);
-		assert_eq!(mp3.segments, ["https://cdn.example.com/media/0.mp3"]);
+		assert_eq!(
+			mp3.segments,
+			[
+				Segment {
+					url: "https://cdn.example.com/media/0.mp3".to_owned(),
+					seconds: 10.0,
+				},
+				Segment {
+					url: "https://cdn.example.com/aac_160k/abc/no-info.mp3".to_owned(),
+					seconds: 0.0,
+				},
+			]
+		);
 	}
 
 	#[test]
@@ -476,7 +540,8 @@ mod tests {
 				std::thread::sleep(Duration::from_millis((40 - index as u64) % 7));
 				Ok(vec![index as u8])
 			},
-			|bytes| {
+			|index, bytes| {
+				assert_eq!(bytes, [index as u8]);
 				out.extend_from_slice(bytes);
 				Ok(())
 			},
@@ -500,7 +565,7 @@ mod tests {
 					Ok(vec![0])
 				}
 			},
-			|_| Ok(()),
+			|_, _| Ok(()),
 		);
 		assert!(result.is_err());
 		assert!(
@@ -509,14 +574,14 @@ mod tests {
 		);
 
 		let cancelled = AtomicBool::new(true);
-		let result = download_in_order(&items, &cancelled, |_| Ok(vec![0]), |_| Ok(()));
+		let result = download_in_order(&items, &cancelled, |_| Ok(vec![0]), |_, _| Ok(()));
 		assert_eq!(result, Err("曲のダウンロードを中止しました".to_owned()));
 
 		let result = download_in_order(
 			&items,
 			&AtomicBool::new(false),
 			|_| Ok(vec![0]),
-			|_| Err("disk full".into()),
+			|_, _| Err("disk full".into()),
 		);
 		assert_eq!(result, Err("disk full".to_owned()), "a failed write stops the threads");
 	}
@@ -561,13 +626,21 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let streams = SoundCloudStreams::new(dir.path().to_owned());
 		let path = streams
-			.fetch(&AudioSource::SoundCloud(293), &AtomicBool::new(false))
+			.fetch(
+				&AudioSource::SoundCloud(293),
+				&StreamProgress::default(),
+				&AtomicBool::new(false),
+			)
 			.unwrap();
 		assert!(fs::metadata(&path).unwrap().len() > 1_000_000);
 		let decoder = rodio::Decoder::try_from(File::open(&path).unwrap()).unwrap();
 		assert!(decoder.take(44_100).count() > 0);
 		let again = streams
-			.fetch(&AudioSource::SoundCloud(293), &AtomicBool::new(true))
+			.fetch(
+				&AudioSource::SoundCloud(293),
+				&StreamProgress::default(),
+				&AtomicBool::new(true),
+			)
 			.unwrap();
 		assert_eq!(again, path, "served from the cache");
 	}
