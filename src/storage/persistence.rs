@@ -619,6 +619,7 @@ mod tests {
 		streamed.source = crate::domain::TrackSource::SoundCloud {
 			id: 293,
 			url: "https://soundcloud.com/forss/flickermood".to_owned(),
+			artwork_url: None,
 		};
 		state.tracks.push(streamed.clone());
 		assert!(reconcile_missing_tracks(&mut state).is_empty());

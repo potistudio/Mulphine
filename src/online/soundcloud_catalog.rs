@@ -85,6 +85,7 @@ impl SoundCloudTrack {
 			source: TrackSource::SoundCloud {
 				id: self.id,
 				url: self.url.clone(),
+				artwork_url: self.large_artwork_url(),
 			},
 		}
 	}
@@ -280,10 +281,22 @@ impl SoundCloudCatalog {
 			.collect())
 	}
 
-	/// Downloads the artwork of `track` in the size stored with tracks. `None` when it has none
-	/// or it cannot be decoded.
-	pub fn artwork(&self, track: &SoundCloudTrack) -> Result<Option<(ArtworkId, ArtworkAsset)>, LookupError> {
-		let Some(url) = track.large_artwork_url() else {
+	/// Downloads the artwork of SoundCloud's track `id` in the size stored with tracks, from
+	/// `artwork_url` when known. `None` when the track has none or it cannot be decoded.
+	pub fn artwork(
+		&self,
+		id: u64,
+		artwork_url: Option<&str>,
+	) -> Result<Option<(ArtworkId, ArtworkAsset)>, LookupError> {
+		let url = match artwork_url {
+			Some(url) => Some(url.to_owned()),
+			// Tracks saved before the address was kept ask SoundCloud for it.
+			None => {
+				let track: ApiTrack = soundcloud_api::api(&self.http, &format!("tracks/{id}"), &[])?;
+				track.to_soundcloud_track().and_then(|t| t.large_artwork_url())
+			}
+		};
+		let Some(url) = url else {
 			return Ok(None);
 		};
 		let bytes = self.http.get(&url, &[], MAX_ARTWORK_BYTES)?;
@@ -615,6 +628,11 @@ pub(super) mod tests {
 		assert_eq!(track.album_artist.as_deref(), Some("Forss"));
 		assert_eq!(track.soundcloud_id(), Some(293));
 		assert_eq!(track.path, std::path::PathBuf::new());
+		assert!(
+			matches!(&track.source, TrackSource::SoundCloud { artwork_url: Some(url), .. } if url.ends_with("-t500x500.jpg")),
+			"the artwork can be downloaded later: {:?}",
+			track.source
+		);
 	}
 
 	#[test]
@@ -801,7 +819,16 @@ pub(super) mod tests {
 			panic!("a playlist address opens tracks");
 		};
 		assert!(playlist.len() > 5, "later tracks are completed: {}", playlist.len());
-		assert!(catalog.artwork(&opened[0]).unwrap().is_some());
+		assert!(
+			catalog
+				.artwork(293, opened[0].large_artwork_url().as_deref())
+				.unwrap()
+				.is_some()
+		);
+		assert!(
+			catalog.artwork(293, None).unwrap().is_some(),
+			"the address is looked up"
+		);
 
 		let Opened::Account(account) = catalog.open_url("https://soundcloud.com/forss").unwrap() else {
 			panic!("a profile address opens the account");

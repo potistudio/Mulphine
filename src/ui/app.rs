@@ -1156,6 +1156,7 @@ pub fn App() -> Element {
 	});
 	use_context_provider(|| ctx);
 	use_artwork_server(ctx);
+	super::soundcloud::use_queue_artwork(ctx);
 	use_hook(|| {
 		spawn(run_playback_poller(ctx, engine.clone()));
 		spawn(run_keyboard(ctx));

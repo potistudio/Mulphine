@@ -51,6 +51,9 @@ pub enum TrackSource {
 		id: u64,
 		/// Address of the track's page on soundcloud.com.
 		url: String,
+		/// Address of the artwork to download for the track, if SoundCloud named one.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		artwork_url: Option<String>,
 	},
 }
 

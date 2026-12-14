@@ -16,14 +16,14 @@ use super::app::{Ctx, Route, ToastKind, use_ctx};
 use super::icons;
 use super::virtual_rows::{VirtualRowGroup, use_virtual_rows};
 use super::widgets::{Equalizer, TRACK_ROW_HEIGHT, summary_line};
-use crate::domain::{SoundCloudAccount, TrackId, format_duration};
+use crate::domain::{SoundCloudAccount, TrackId, TrackSource, format_duration};
 use crate::online::{
 	AccountPlaylists, LookupError, MAX_LIKED_TRACKS, Opened, SoundCloudCatalog, SoundCloudPlaylist, SoundCloudTrack,
 	is_soundcloud_url,
 };
 
-/// Most tracks whose artwork is downloaded when a list is played, from the selected one on.
-const ARTWORK_AHEAD: usize = 50;
+/// Tracks after the current one whose artwork is downloaded ahead of their turn.
+const ARTWORK_AHEAD: usize = 20;
 
 /// What the SoundCloud pages show, kept while other pages are shown.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -329,44 +329,30 @@ impl Ctx {
 	}
 
 	/// Adds the playable ones of `tracks` as streams and returns their ids, in order.
-	fn soundcloud_ids(self, tracks: &[SoundCloudTrack]) -> (Vec<TrackId>, Vec<SoundCloudTrack>) {
-		let playable: Vec<SoundCloudTrack> = tracks.iter().filter(|t| t.playable).cloned().collect();
-		let ids = self.mutate(|s| s.add_soundcloud_tracks(playable.iter().map(SoundCloudTrack::to_track).collect()));
-		(ids, playable)
+	fn soundcloud_ids(self, tracks: &[SoundCloudTrack]) -> Vec<TrackId> {
+		let playable = tracks
+			.iter()
+			.filter(|t| t.playable)
+			.map(SoundCloudTrack::to_track)
+			.collect();
+		self.mutate(|s| s.add_soundcloud_tracks(playable))
 	}
 
 	/// Plays the playable ones of `tracks`, starting at `tracks[index]`.
 	pub fn play_soundcloud(self, tracks: &[SoundCloudTrack], index: usize) {
-		let Some(selected) = tracks.get(index).filter(|t| t.playable) else {
+		if !tracks.get(index).is_some_and(|t| t.playable) {
 			return;
-		};
-		let selected = selected.id;
-		let (ids, playable) = self.soundcloud_ids(tracks);
-		let start = playable.iter().position(|t| t.id == selected).unwrap_or(0);
+		}
+		// Position among the playable tracks, which are the ones queued.
+		let start = tracks[..index].iter().filter(|t| t.playable).count();
+		let ids = self.soundcloud_ids(tracks);
 		self.play_list(&ids, start);
-		self.fetch_soundcloud_artwork_from(&ids, &playable, start);
 	}
 
 	/// Plays the playable ones of `tracks` in random order.
 	pub fn shuffle_soundcloud(self, tracks: &[SoundCloudTrack]) {
-		let (ids, playable) = self.soundcloud_ids(tracks);
+		let ids = self.soundcloud_ids(tracks);
 		self.shuffle_all(&ids);
-		let current = self.state.peek().queue.current;
-		let start = current.and_then(|c| ids.iter().position(|id| *id == c)).unwrap_or(0);
-		self.fetch_soundcloud_artwork_from(&ids, &playable, start);
-	}
-
-	/// Downloads the artwork of the tracks from `start` on, up to [`ARTWORK_AHEAD`] of them.
-	fn fetch_soundcloud_artwork_from(self, ids: &[TrackId], tracks: &[SoundCloudTrack], start: usize) {
-		let artwork: Vec<(TrackId, SoundCloudTrack)> = ids
-			.iter()
-			.copied()
-			.zip(tracks.iter().cloned())
-			.cycle()
-			.skip(start)
-			.take(ids.len().min(ARTWORK_AHEAD))
-			.collect();
-		self.fetch_soundcloud_artwork(artwork);
 	}
 
 	/// Queues `track` right after the current track (`next`), or at the end of the manual queue.
@@ -382,7 +368,6 @@ impl Ctx {
 		} else {
 			self.add_to_queue(id);
 		}
-		self.fetch_soundcloud_artwork(vec![(id, track.clone())]);
 	}
 
 	/// Adds `track` to the library.
@@ -393,32 +378,38 @@ impl Ctx {
 					ToastKind::Success,
 					format!("「{}」をライブラリに追加しました", track.title),
 				);
-				self.fetch_soundcloud_artwork(vec![(id, track.clone())]);
+				// Library views show it whether or not it is queued.
+				self.fetch_soundcloud_artwork(vec![id]);
 			}
 			None => self.toast(ToastKind::Info, "この曲はすでにライブラリにあります"),
 		}
 	}
 
-	/// Downloads the artwork of the tracks that have none yet, one at a time, in order.
-	fn fetch_soundcloud_artwork(self, tracks: Vec<(TrackId, SoundCloudTrack)>) {
+	/// Downloads the artwork of the SoundCloud tracks `ids` that have none yet, one at a time, in
+	/// order.
+	fn fetch_soundcloud_artwork(self, ids: Vec<TrackId>) {
 		let state = self.state;
-		let missing = move |id: TrackId| state.peek().track(id).is_some_and(|t| t.artwork_id.is_none());
-		let tracks: Vec<(TrackId, SoundCloudTrack)> = tracks
-			.into_iter()
-			.filter(|(id, track)| track.thumbnail_url().is_some() && missing(*id))
-			.collect();
-		if tracks.is_empty() {
+		// SoundCloud's id and artwork address of a track still without artwork.
+		let missing = move |id: TrackId| {
+			let state = state.peek();
+			let track = state.track(id).filter(|t| t.artwork_id.is_none())?;
+			match &track.source {
+				TrackSource::SoundCloud { id, artwork_url, .. } => Some((*id, artwork_url.clone())),
+				TrackSource::File => None,
+			}
+		};
+		if !ids.iter().any(|id| missing(*id).is_some()) {
 			return;
 		}
 		Self::spawn_in_app(async move {
-			for (id, track) in tracks {
+			for id in ids {
 				// Another download may have finished it meanwhile.
-				if !missing(id) {
+				let Some((soundcloud_id, artwork_url)) = missing(id) else {
 					continue;
-				}
+				};
 				let catalog = catalog();
 				let Ok(Ok(Some((artwork_id, asset)))) =
-					tokio::task::spawn_blocking(move || catalog.artwork(&track)).await
+					tokio::task::spawn_blocking(move || catalog.artwork(soundcloud_id, artwork_url.as_deref())).await
 				else {
 					continue;
 				};
@@ -427,6 +418,25 @@ impl Ctx {
 			}
 		});
 	}
+}
+
+/// Downloads the artwork of the SoundCloud tracks about to play: the current one and the next
+/// [`ARTWORK_AHEAD`] in play order, whichever way they were queued. Each track is tried once per
+/// run of the app.
+pub fn use_queue_artwork(ctx: Ctx) {
+	let wanted = use_memo(move || ctx.state.read().streams_missing_artwork(ARTWORK_AHEAD));
+	let tried = use_hook(|| Rc::new(std::cell::RefCell::new(HashSet::<TrackId>::new())));
+	use_effect(move || {
+		let fresh: Vec<TrackId> = wanted
+			.read()
+			.iter()
+			.copied()
+			.filter(|id| tried.borrow_mut().insert(*id))
+			.collect();
+		if !fresh.is_empty() {
+			ctx.fetch_soundcloud_artwork(fresh);
+		}
+	});
 }
 
 /// The SoundCloud page: search, and the likes and playlists of the chosen account.

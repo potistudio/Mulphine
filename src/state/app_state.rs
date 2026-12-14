@@ -356,6 +356,24 @@ impl AppState {
 	// ----- Streamed tracks -----
 
 	/// Ids of the library and stream tracks, by SoundCloud id.
+	/// The SoundCloud tracks without artwork among the current track and the `ahead` tracks after
+	/// it, in play order (shuffled or not, manually queued ones first).
+	pub fn streams_missing_artwork(&self, ahead: usize) -> Vec<TrackId> {
+		let queue = &self.queue;
+		queue
+			.current
+			.iter()
+			.chain(&queue.up_next)
+			.chain(&queue.upcoming)
+			.take(ahead.saturating_add(1))
+			.copied()
+			.filter(|id| {
+				self.track(*id)
+					.is_some_and(|t| t.soundcloud_id().is_some() && t.artwork_id.is_none())
+			})
+			.collect()
+	}
+
 	fn soundcloud_ids(&self) -> HashMap<u64, TrackId> {
 		self.streams
 			.values()
@@ -1381,6 +1399,7 @@ mod tests {
 		t.source = TrackSource::SoundCloud {
 			id: soundcloud_id,
 			url: format!("https://soundcloud.com/uploader/{soundcloud_id}"),
+			artwork_url: None,
 		};
 		t
 	}
@@ -1476,6 +1495,31 @@ mod tests {
 			!backend.take().iter().any(|c| matches!(c, AudioCommand::Prefetch(_))),
 			"the stream played before is not prefetched"
 		);
+	}
+
+	#[test]
+	fn artwork_is_wanted_for_the_streams_about_to_play_in_play_order() {
+		let (mut state, _backend, files) = setup(1);
+		let streams = state.add_soundcloud_tracks((0..30).map(|i| soundcloud_track(&format!("S{i}"), i)).collect());
+		let mut list = files.clone();
+		list.extend(&streams);
+		state.play_tracks(&list, 0);
+		state.toggle_shuffle();
+		let wanted = state.streams_missing_artwork(5);
+		let order: Vec<TrackId> = state.queue.upcoming.iter().take(5).copied().collect();
+		assert_eq!(wanted.len(), 5, "the current track is a file, so all five are streams");
+		assert_eq!(wanted, order, "follows the shuffled queue, not the list");
+
+		let asset = ArtworkAsset {
+			data_uri: "".into(),
+			accent_rgb: [0; 3],
+		};
+		state.attach_artwork(order[0], ArtworkId("a".to_owned()), asset);
+		state.play_next(streams[29]);
+		let wanted = state.streams_missing_artwork(5);
+		assert_eq!(wanted[0], streams[29], "manually queued tracks play first");
+		assert!(!wanted.contains(&order[0]), "it has artwork now");
+		assert!(!wanted.contains(&files[0]), "files have artwork of their own");
 	}
 
 	#[test]
