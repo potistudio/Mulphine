@@ -6,7 +6,7 @@
 //!
 //! [`AppState::streams`]: crate::state::AppState::streams
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -36,16 +36,10 @@ pub struct SoundCloudView {
 	pub account_lookup: Remote<()>,
 	/// The form that adds an account is shown, although an account is there already.
 	pub adding_account: bool,
-	/// Tracks the chosen account liked: ready with the first page, then growing.
-	pub likes: Remote<Rc<Vec<SoundCloudTrack>>>,
-	/// More pages of likes are on their way.
-	pub likes_more: bool,
-	/// Why the later pages of likes stopped, when they failed after the first.
-	pub likes_error: Option<String>,
-	/// Identifies the load of likes in progress; pages of replaced loads are dropped.
-	likes_seq: u64,
-	/// Playlists the chosen account made or liked.
-	pub playlists: Remote<Rc<AccountPlaylists>>,
+	/// What was loaded for each added account, by account id, kept while another account is
+	/// shown so that switching back shows it at once. Kept until the app quits, the account is
+	/// removed or added again, or the user reloads it.
+	accounts: HashMap<u64, AccountView>,
 	/// The playlist opened last.
 	pub playlist: Option<OpenPlaylist>,
 	/// Identifies the latest load; answers of replaced loads are dropped.
@@ -53,16 +47,32 @@ pub struct SoundCloudView {
 }
 
 impl SoundCloudView {
-	/// Forgets what was loaded for the account, which changed. Loads in progress are dropped.
-	fn reset_account(&mut self) {
-		self.likes = Remote::Idle;
-		self.likes_more = false;
-		self.likes_error = None;
-		self.likes_seq = 0;
-		self.playlists = Remote::Idle;
+	/// What was loaded for the account `id`; nothing yet when it was never shown.
+	pub fn account(&self, id: u64) -> AccountView {
+		self.accounts.get(&id).cloned().unwrap_or_default()
+	}
+
+	/// Closes the form that adds an account.
+	fn close_account_form(&mut self) {
 		self.account_lookup = Remote::Idle;
 		self.adding_account = false;
 	}
+}
+
+/// The likes and playlists loaded for one SoundCloud account. Its loads keep going while another
+/// account is shown.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AccountView {
+	/// Tracks the account liked: ready with the first page, then growing.
+	pub likes: Remote<Rc<Vec<SoundCloudTrack>>>,
+	/// More pages of likes are on their way.
+	pub likes_more: bool,
+	/// Why the later pages of likes stopped, when they failed after the first.
+	pub likes_error: Option<String>,
+	/// Identifies the load of likes in progress; pages of replaced loads are dropped.
+	likes_seq: u64,
+	/// Playlists the account made or liked.
+	pub playlists: Remote<Rc<AccountPlaylists>>,
 }
 
 /// Tabs of the SoundCloud page.
@@ -111,21 +121,19 @@ fn request_error(err: &LookupError, not_found: &str) -> String {
 	}
 }
 
-/// Picks one slot of [`SoundCloudView`] to load into.
-type Slot<U> = fn(&mut SoundCloudView) -> Option<&mut Remote<U>>;
-
 impl Ctx {
 	/// Loads something into `slot` of the SoundCloud view: runs `fetch` on a blocking thread and
 	/// stores what `finish` makes of its result. A later load of the same slot replaces this one.
-	fn load_soundcloud<T, U>(
+	fn load_soundcloud<T, U, S>(
 		self,
-		slot: Slot<U>,
+		slot: S,
 		not_found: &'static str,
 		fetch: impl FnOnce(&SoundCloudCatalog) -> Result<T, LookupError> + Send + 'static,
 		finish: impl FnOnce(Self, T) -> Remote<U> + 'static,
 	) where
 		T: Send + 'static,
 		U: Clone + 'static,
+		S: for<'a> Fn(&'a mut SoundCloudView) -> Option<&'a mut Remote<U>> + Copy + 'static,
 	{
 		let mut view = self.soundcloud;
 		let seq = {
@@ -197,15 +205,13 @@ impl Ctx {
 		if view.peek().tab != tab {
 			view.write().tab = tab;
 		}
-		let view = view.peek();
-		let has_account = self.state.peek().soundcloud_account().is_some();
+		let Some(id) = self.state.peek().soundcloud_account().map(|a| a.id) else {
+			return;
+		};
+		let loaded = view.peek().account(id);
 		match tab {
-			SoundCloudTab::Likes if has_account && matches!(view.likes, Remote::Idle) => {
-				drop(view);
-				self.load_soundcloud_likes();
-			}
-			SoundCloudTab::Playlists if has_account && matches!(view.playlists, Remote::Idle) => {
-				drop(view);
+			SoundCloudTab::Likes if matches!(loaded.likes, Remote::Idle) => self.load_soundcloud_likes(),
+			SoundCloudTab::Playlists if matches!(loaded.playlists, Remote::Idle) => {
 				self.load_soundcloud_playlists();
 			}
 			_ => {}
@@ -244,8 +250,14 @@ impl Ctx {
 	/// Adds `account` (or refreshes it, when it was added before) and shows it on `tab`.
 	fn choose_soundcloud_account(self, account: SoundCloudAccount, tab: SoundCloudTab) {
 		let name = account.username.clone();
+		let id = account.id;
 		self.update(|s| s.add_soundcloud_account(account));
-		self.reset_soundcloud_account(tab);
+		{
+			// Added again: load it afresh.
+			let mut view = self.soundcloud;
+			view.write().accounts.remove(&id);
+		}
+		self.show_soundcloud_account(tab);
 		self.toast(ToastKind::Info, format!("{name} のいいねとプレイリストを表示します"));
 	}
 
@@ -258,15 +270,21 @@ impl Ctx {
 		}
 		if self.update(|s| s.select_soundcloud_account(id)) {
 			let tab = self.soundcloud.peek().tab;
-			self.reset_soundcloud_account(tab);
+			self.show_soundcloud_account(tab);
 		}
 	}
 
 	/// Removes the SoundCloud account `id`, showing another one when it was shown.
 	pub fn remove_soundcloud_account(self, id: u64) {
 		self.update(|s| s.remove_soundcloud_account(id));
-		let tab = self.soundcloud.peek().tab;
-		self.reset_soundcloud_account(tab);
+		let tab = {
+			// Its loads in progress stop once their results have nowhere to go.
+			let mut view = self.soundcloud;
+			let mut view = view.write();
+			view.accounts.remove(&id);
+			view.tab
+		};
+		self.show_soundcloud_account(tab);
 	}
 
 	/// Shows or hides the form that adds a SoundCloud account.
@@ -277,11 +295,11 @@ impl Ctx {
 		view.account_lookup = Remote::Idle;
 	}
 
-	/// Drops what was loaded for the previous account and loads `tab` for the shown one.
-	fn reset_soundcloud_account(self, tab: SoundCloudTab) {
+	/// Shows `tab` for the account that is now shown, loading it unless it was loaded before.
+	fn show_soundcloud_account(self, tab: SoundCloudTab) {
 		{
 			let mut view = self.soundcloud;
-			view.write().reset_account();
+			view.write().close_account_form();
 		}
 		self.show_soundcloud_tab(tab);
 	}
@@ -292,15 +310,18 @@ impl Ctx {
 		let Some(account) = self.state.peek().soundcloud_account().cloned() else {
 			return;
 		};
+		let id = account.id;
 		let mut view = self.soundcloud;
 		let seq = {
 			let mut view = view.write();
 			view.seq = view.seq.wrapping_add(1);
-			view.likes_seq = view.seq;
-			view.likes = Remote::Loading(view.seq);
-			view.likes_more = true;
-			view.likes_error = None;
-			view.seq
+			let seq = view.seq;
+			let loaded = view.accounts.entry(id).or_default();
+			loaded.likes_seq = seq;
+			loaded.likes = Remote::Loading(seq);
+			loaded.likes_more = true;
+			loaded.likes_error = None;
+			seq
 		};
 		Self::spawn_in_app(async move {
 			let (sender, mut pages) = tokio::sync::mpsc::unbounded_channel();
@@ -314,21 +335,21 @@ impl Ctx {
 			});
 			while let Some(page) = pages.recv().await {
 				let mut view = view.write();
-				if view.likes_seq != seq {
+				let Some(loaded) = view.accounts.get_mut(&id).filter(|l| l.likes_seq == seq) else {
 					return;
-				}
-				match (page, &mut view.likes) {
+				};
+				match (page, &mut loaded.likes) {
 					(Ok(page), Remote::Ready(tracks)) => Rc::make_mut(tracks).extend(page),
 					(Ok(page), likes) => *likes = Remote::Ready(Rc::new(page)),
-					(Err(message), Remote::Ready(_)) => view.likes_error = Some(message),
+					(Err(message), Remote::Ready(_)) => loaded.likes_error = Some(message),
 					(Err(message), likes) => *likes = Remote::Failed(message),
 				}
 			}
 			let mut view = view.write();
-			if view.likes_seq == seq {
-				view.likes_more = false;
-				if matches!(view.likes, Remote::Loading(_)) {
-					view.likes = Remote::Failed("いいねを読み込めませんでした".to_owned());
+			if let Some(loaded) = view.accounts.get_mut(&id).filter(|l| l.likes_seq == seq) {
+				loaded.likes_more = false;
+				if matches!(loaded.likes, Remote::Loading(_)) {
+					loaded.likes = Remote::Failed("いいねを読み込めませんでした".to_owned());
 				}
 			}
 		});
@@ -339,8 +360,13 @@ impl Ctx {
 		let Some(account) = self.state.peek().soundcloud_account().cloned() else {
 			return;
 		};
+		let id = account.id;
+		{
+			let mut view = self.soundcloud;
+			view.write().accounts.entry(id).or_default();
+		}
 		self.load_soundcloud(
-			|v| Some(&mut v.playlists),
+			move |v| v.accounts.get_mut(&id).map(|a| &mut a.playlists),
 			"アカウントが見つかりませんでした",
 			move |catalog| catalog.playlists(account.id),
 			|_, playlists| Remote::Ready(Rc::new(playlists)),
@@ -659,10 +685,12 @@ fn LikesTab() -> Element {
 			AccountForm { cancellable: true }
 		};
 	}
-	let (likes, more, error) = {
-		let view = ctx.soundcloud.read();
-		(view.likes.clone(), view.likes_more, view.likes_error.clone())
-	};
+	let AccountView {
+		likes,
+		likes_more: more,
+		likes_error: error,
+		..
+	} = ctx.soundcloud.read().account(account.id);
 	rsx! {
 		AccountBar {
 			account,
@@ -731,7 +759,7 @@ fn PlaylistsTab() -> Element {
 			AccountForm { cancellable: true }
 		};
 	}
-	let playlists = ctx.soundcloud.read().playlists.clone();
+	let playlists = ctx.soundcloud.read().account(account.id).playlists;
 	rsx! {
 		AccountBar {
 			account,
