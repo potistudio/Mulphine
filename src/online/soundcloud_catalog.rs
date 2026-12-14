@@ -20,16 +20,10 @@ use crate::domain::{
 const SEARCH_LIMIT: &str = "40";
 /// Most tracks requested by id at once (the API's own limit is 50).
 const TRACKS_PER_REQUEST: usize = 50;
-/// Most tracks of a playlist that are opened.
-const MAX_PLAYLIST_TRACKS: usize = 500;
 /// Largest artwork accepted, in bytes.
 const MAX_ARTWORK_BYTES: u64 = 8 * 1024 * 1024;
 /// Items requested per page of likes and playlists.
-const PAGE_LIMIT: &str = "200";
-/// Most liked tracks that are listed, the most recent first.
-pub const MAX_LIKED_TRACKS: usize = 2000;
-/// Most playlists of an account that are listed, of each kind.
-const MAX_PLAYLISTS: usize = 500;
+const PAGE_LIMIT: &str = "50";
 
 /// A track found on SoundCloud.
 #[derive(Clone, Debug, PartialEq)]
@@ -211,27 +205,44 @@ impl SoundCloudCatalog {
 		})
 	}
 
-	/// The tracks the account `account_id` liked, the most recently liked first, up to
-	/// [`MAX_LIKED_TRACKS`].
-	pub fn liked_tracks(&self, account_id: u64) -> Result<Vec<SoundCloudTrack>, LookupError> {
-		let likes: Vec<TrackLike> = self.pages(&format!("users/{account_id}/track_likes"), MAX_LIKED_TRACKS)?;
-		Ok(likes
-			.iter()
-			.filter_map(|like| like.track.as_ref()?.to_soundcloud_track())
-			.collect())
+	/// Every track the account `account_id` liked, the most recently liked first, handed to
+	/// `page` a page at a time as they arrive. Stops early when `page` returns `false`.
+	pub fn liked_tracks(
+		&self,
+		account_id: u64,
+		mut page: impl FnMut(Vec<SoundCloudTrack>) -> bool,
+	) -> Result<(), LookupError> {
+		self.pages(&format!("users/{account_id}/track_likes"), |likes: Vec<TrackLike>| {
+			page(
+				likes
+					.iter()
+					.filter_map(|like| like.track.as_ref()?.to_soundcloud_track())
+					.collect(),
+			)
+		})
 	}
 
-	/// The public playlists the account `account_id` made or liked.
+	/// Every public playlist the account `account_id` made or liked.
 	pub fn playlists(&self, account_id: u64) -> Result<AccountPlaylists, LookupError> {
-		let own: Vec<ApiPlaylist> = self.pages(&format!("users/{account_id}/playlists"), MAX_PLAYLISTS)?;
-		let liked: Vec<PlaylistLike> = self.pages(&format!("users/{account_id}/playlist_likes"), MAX_PLAYLISTS)?;
-		Ok(AccountPlaylists {
-			own: own.iter().filter_map(ApiPlaylist::to_soundcloud_playlist).collect(),
-			liked: liked
-				.iter()
-				.filter_map(|like| like.playlist.as_ref()?.to_soundcloud_playlist())
-				.collect(),
-		})
+		let mut playlists = AccountPlaylists::default();
+		self.pages(&format!("users/{account_id}/playlists"), |own: Vec<ApiPlaylist>| {
+			playlists
+				.own
+				.extend(own.iter().filter_map(ApiPlaylist::to_soundcloud_playlist));
+			true
+		})?;
+		self.pages(
+			&format!("users/{account_id}/playlist_likes"),
+			|liked: Vec<PlaylistLike>| {
+				playlists.liked.extend(
+					liked
+						.iter()
+						.filter_map(|like| like.playlist.as_ref()?.to_soundcloud_playlist()),
+				);
+				true
+			},
+		)?;
+		Ok(playlists)
 	}
 
 	/// The playlist `playlist_id` and its tracks, in order.
@@ -243,28 +254,27 @@ impl SoundCloudCatalog {
 		Ok((summary, self.complete(playlist.tracks)?))
 	}
 
-	/// The items of the paged list at `path`, following its pages until `max` items.
-	fn pages<T: DeserializeOwned>(&self, path: &str, max: usize) -> Result<Vec<T>, LookupError> {
-		let mut items = Vec::new();
+	/// Hands every page of the paged list at `path` to `each`, until the last page or until
+	/// `each` returns `false`.
+	fn pages<T: DeserializeOwned>(&self, path: &str, mut each: impl FnMut(Vec<T>) -> bool) -> Result<(), LookupError> {
 		let mut page: Collection<T> = soundcloud_api::api(&self.http, path, &[("limit", PAGE_LIMIT)])?;
 		loop {
 			let empty = page.collection.is_empty();
-			items.extend(page.collection);
+			if !each(page.collection) {
+				return Ok(());
+			}
 			// The client id goes only to the API itself.
 			match page.next_href {
-				Some(next) if !empty && items.len() < max && next.starts_with(&format!("{API_BASE}/")) => {
+				Some(next) if !empty && next.starts_with(&format!("{API_BASE}/")) => {
 					page = soundcloud_api::get_json(&self.http, &next, &[], MAX_RESPONSE_BYTES)?;
 				}
-				_ => break,
+				_ => return Ok(()),
 			}
 		}
-		items.truncate(max);
-		Ok(items)
 	}
 
 	/// The playlist tracks `tracks` in full: the API sends only the ids of most of them.
-	fn complete(&self, mut tracks: Vec<ApiTrack>) -> Result<Vec<SoundCloudTrack>, LookupError> {
-		tracks.truncate(MAX_PLAYLIST_TRACKS);
+	fn complete(&self, tracks: Vec<ApiTrack>) -> Result<Vec<SoundCloudTrack>, LookupError> {
 		let missing: Vec<u64> = tracks.iter().filter(|t| t.title.is_none()).map(|t| t.id).collect();
 		let mut fetched: HashMap<u64, ApiTrack> = HashMap::new();
 		for ids in missing.chunks(TRACKS_PER_REQUEST) {
@@ -834,8 +844,23 @@ pub(super) mod tests {
 			panic!("a profile address opens the account");
 		};
 		assert_eq!((account.id, account.username.as_str()), (183, "Forss"));
-		let likes = catalog.liked_tracks(account.id).unwrap();
-		assert!(likes.len() > 150, "later pages are read: {}", likes.len());
+		let mut pages = Vec::new();
+		catalog
+			.liked_tracks(account.id, |page| {
+				pages.push(page.len());
+				true
+			})
+			.unwrap();
+		assert!(pages.len() > 3, "every page is read: {pages:?}");
+		assert!(pages.iter().sum::<usize>() > 150, "{pages:?}");
+		let mut first = 0;
+		catalog
+			.liked_tracks(account.id, |page| {
+				first += 1;
+				page.is_empty()
+			})
+			.unwrap();
+		assert_eq!(first, 1, "stops when asked to");
 		let playlists = catalog.playlists(account.id).unwrap();
 		assert!(
 			!playlists.own.is_empty() && !playlists.liked.is_empty(),

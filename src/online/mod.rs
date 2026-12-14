@@ -19,8 +19,7 @@ use std::collections::{HashMap, HashSet};
 
 pub use client::{ArtistImageClient, Lookup, LookupError};
 pub use soundcloud_catalog::{
-	AccountPlaylists, MAX_LIKED_TRACKS, Opened, SoundCloudCatalog, SoundCloudPlaylist, SoundCloudTrack,
-	is_soundcloud_url,
+	AccountPlaylists, Opened, SoundCloudCatalog, SoundCloudPlaylist, SoundCloudTrack, is_soundcloud_url,
 };
 pub use soundcloud_stream::{MAX_CACHE_BYTES, SoundCloudStreams};
 

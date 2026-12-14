@@ -1493,6 +1493,19 @@ p {
 	font-size: 12px;
 }
 
+.spinner.soundcloud-more {
+	width: 14px;
+	height: 14px;
+	margin-left: 10px;
+	vertical-align: middle;
+}
+
+.soundcloud-retry {
+	margin-left: 8px;
+	color: var(--accent-text);
+	font-weight: 600;
+}
+
 .soundcloud-grid {
 	padding-top: 4px;
 }
