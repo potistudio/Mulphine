@@ -1621,9 +1621,11 @@ mod tests {
 			accent_rgb: [0; 3],
 		};
 		state.attach_artwork(order[0], ArtworkId("a".to_owned()), asset);
-		state.play_next(streams[29]);
+		// Any stream but the one that got artwork, wherever the shuffle put it.
+		let queued = *streams.iter().rev().find(|&&id| id != order[0]).unwrap();
+		state.play_next(queued);
 		let wanted = state.streams_missing_artwork(5);
-		assert_eq!(wanted[0], streams[29], "manually queued tracks play first");
+		assert_eq!(wanted[0], queued, "manually queued tracks play first");
 		assert!(!wanted.contains(&order[0]), "it has artwork now");
 		assert!(!wanted.contains(&files[0]), "files have artwork of their own");
 	}
