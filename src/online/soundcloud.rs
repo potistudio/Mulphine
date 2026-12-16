@@ -1,5 +1,4 @@
-//! Artist pictures from SoundCloud, looked up through the API of its web app (`api-v2`) with the
-//! client id that SoundCloud's pages hand to that app.
+//! Artist pictures from SoundCloud, looked up through the API of its web app ([`soundcloud_api`]).
 //!
 //! That API is undocumented, so a change on SoundCloud's side can break the lookup. SoundCloud is
 //! then paused for a while ([`PAUSE_AFTER_ERROR`]) and only Deezer keeps finding pictures.
@@ -16,13 +15,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use super::client::{Http, LookupError};
+use super::soundcloud_api::{self, Collection};
 use super::{ArtistQuery, match_key};
 
-/// Pages whose data carries the client id, tried in order.
-const SITE_PAGES: [&str; 2] = ["https://soundcloud.com/", "https://soundcloud.com/discover"];
-/// Name of the script variable that holds the data of a page.
-const HYDRATION_VARIABLE: &str = "window.__sc_hydration";
-const API_BASE: &str = "https://api-v2.soundcloud.com";
 /// Accounts requested per search.
 const SEARCH_LIMIT: &str = "20";
 /// Latest uploads of an account compared with the library.
@@ -37,12 +32,8 @@ const MIN_MATCHING_TITLES: usize = 2;
 const MIN_CONTAINED_TITLE_CHARS: usize = 4;
 /// How long SoundCloud is not asked after it failed.
 const PAUSE_AFTER_ERROR: Duration = Duration::from_secs(30 * 60);
-/// Largest page accepted, in bytes.
-const MAX_PAGE_BYTES: u64 = 4 * 1024 * 1024;
-/// Largest API response accepted, in bytes.
-const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Looks up pictures on SoundCloud, remembering the client id between lookups.
+/// Looks up pictures on SoundCloud, one lookup at a time.
 #[derive(Default)]
 pub(super) struct SoundCloud {
 	state: Mutex<State>,
@@ -50,7 +41,6 @@ pub(super) struct SoundCloud {
 
 #[derive(Default)]
 struct State {
-	client_id: Option<String>,
 	/// SoundCloud is not asked until then.
 	paused_until: Option<Instant>,
 }
@@ -92,57 +82,10 @@ impl State {
 		Ok(None)
 	}
 
-	/// Requests `path` of the API and returns the items of its `collection`. Fetches the client id
-	/// first when it is not known, and again when the API rejects the known one.
-	fn api<T: DeserializeOwned>(
-		&mut self,
-		http: &Http,
-		path: &str,
-		query: &[(&str, &str)],
-	) -> Result<Vec<T>, LookupError> {
-		let url = format!("{API_BASE}/{path}");
-		loop {
-			let (client_id, fresh) = match &self.client_id {
-				Some(id) => (id.clone(), false),
-				None => (fetch_client_id(http)?, true),
-			};
-			self.client_id = Some(client_id.clone());
-			let mut params = query.to_vec();
-			params.push(("client_id", &client_id));
-			match http.get(&url, &params, MAX_RESPONSE_BYTES) {
-				// SoundCloud replaces the client id from time to time.
-				Err(LookupError::Http(ureq::Error::StatusCode(401 | 403))) if !fresh => self.client_id = None,
-				result => {
-					let page: Collection<T> = serde_json::from_slice(&result?).map_err(LookupError::InvalidResponse)?;
-					return Ok(page.collection);
-				}
-			}
-		}
+	/// Requests `path` of the API and returns the items of its `collection`.
+	fn api<T: DeserializeOwned>(&self, http: &Http, path: &str, query: &[(&str, &str)]) -> Result<Vec<T>, LookupError> {
+		soundcloud_api::api::<Collection<T>>(http, path, query).map(|page| page.collection)
 	}
-}
-
-/// Fetches the client id of the web app from one of [`SITE_PAGES`].
-fn fetch_client_id(http: &Http) -> Result<String, LookupError> {
-	for page in SITE_PAGES {
-		let html = http.get(page, &[], MAX_PAGE_BYTES)?;
-		if let Some(id) = client_id_in(&String::from_utf8_lossy(&html)) {
-			return Ok(id);
-		}
-	}
-	Err(LookupError::MissingClientId)
-}
-
-/// The client id in the data of a page: the `id` of its `apiClient` entry.
-fn client_id_in(html: &str) -> Option<String> {
-	let start = html.find(HYDRATION_VARIABLE)? + HYDRATION_VARIABLE.len();
-	let data = html[start..].trim_start().strip_prefix('=')?;
-	// The data is followed by the rest of the script, so only its first value is read.
-	let entries: Vec<Hydratable> = serde_json::Deserializer::from_str(data).into_iter().next()?.ok()?;
-	entries
-		.into_iter()
-		.filter(|entry| entry.hydratable == "apiClient")
-		.find_map(|entry| entry.data.get("id")?.as_str().map(str::to_owned))
-		.filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// Accounts named `name` that have a picture, the ones with the most followers first.
@@ -179,23 +122,6 @@ fn matching_titles(tracks: &[UploadedTrack], titles: &[String]) -> usize {
 				.any(|upload| upload == title || (containable && upload.contains(title.as_str())))
 		})
 		.count()
-}
-
-/// One entry of a page's data.
-#[derive(Deserialize)]
-struct Hydratable {
-	#[serde(default)]
-	hydratable: String,
-	#[serde(default)]
-	data: serde_json::Value,
-}
-
-/// A page of API results.
-#[derive(Deserialize)]
-struct Collection<T> {
-	// A plain `default` would require `T: Default`.
-	#[serde(default = "Vec::new")]
-	collection: Vec<T>,
 }
 
 /// A SoundCloud account. The API is undocumented, so every field may be missing or `null`.
@@ -267,23 +193,6 @@ mod tests {
 
 	fn titles(titles: &[&str]) -> Vec<String> {
 		titles.iter().map(|&title| title.to_owned()).collect()
-	}
-
-	#[test]
-	fn the_client_id_is_read_from_the_page_data() {
-		let id = "0123456789abcdefABCDEF0123456789";
-		let html = format!(
-			r#"<script>window.__sc_hydration = [{{"hydratable":"anonymousId","data":"1-2-3"}},
-			{{"hydratable":"apiClient","data":{{"id":"{id}","isExpiring":false}}}},
-			{{"hydratable":"user","data":{{"id":183}}}}];</script><script src="x.js"></script>"#
-		);
-		assert_eq!(client_id_in(&html).as_deref(), Some(id));
-
-		assert_eq!(client_id_in("<html>no data</html>"), None);
-		let without_client = r#"<script>window.__sc_hydration = [{"hydratable":"features","data":{}}];</script>"#;
-		assert_eq!(client_id_in(without_client), None);
-		let odd_id = r#"<script>window.__sc_hydration = [{"hydratable":"apiClient","data":{"id":"short"}}];</script>"#;
-		assert_eq!(client_id_in(odd_id), None);
 	}
 
 	#[test]
@@ -384,7 +293,7 @@ mod tests {
 			"found by a verified name"
 		);
 
-		let mut state = soundcloud.state.lock().unwrap();
+		let state = soundcloud.state.lock().unwrap();
 		let tracks: Vec<UploadedTrack> = state
 			.api(&http, "users/183/tracks", &[("limit", TRACKS_LIMIT)])
 			.unwrap();

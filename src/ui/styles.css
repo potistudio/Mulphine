@@ -1364,6 +1364,231 @@ p {
 	opacity: 0.3;
 }
 
+/* ----- SoundCloud ----- */
+
+.soundcloud-bar {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 14px 0 4px;
+}
+
+.soundcloud-field {
+	flex: 1;
+	max-width: 560px;
+	height: 36px;
+}
+
+.soundcloud-field input {
+	font-size: 14px;
+}
+
+.soundcloud-bar .button {
+	height: 36px;
+}
+
+/* Three actions instead of the single "…" of library rows. */
+.soundcloud-row,
+.soundcloud-table .track-row.header {
+	--actions: 92px;
+}
+
+.soundcloud-row .cell.title {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+}
+
+.row-tag {
+	flex: none;
+	padding: 1px 6px;
+	border-radius: 4px;
+	background: var(--fill);
+	color: var(--text-secondary);
+	font-size: 10px;
+	font-weight: 600;
+}
+
+.soundcloud-row.unavailable .cell.title > .ellipsis,
+.soundcloud-row.unavailable .cell.artist,
+.soundcloud-row.unavailable .artwork {
+	opacity: 0.45;
+}
+
+.soundcloud-tabs {
+	padding-top: 14px;
+}
+
+/* The added accounts, to switch between. */
+.soundcloud-accounts {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	padding-top: 12px;
+}
+
+.soundcloud-account-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	max-width: 220px;
+	height: 30px;
+	padding: 0 12px 0 4px;
+	border: none;
+	border-radius: 15px;
+	background: var(--fill);
+	color: var(--text);
+	font: inherit;
+	font-size: 13px;
+	cursor: pointer;
+	transition: background-color 160ms var(--ease), color 160ms var(--ease);
+}
+
+.soundcloud-account-chip:hover {
+	background: var(--fill-strong);
+}
+
+.soundcloud-account-chip.active {
+	background: var(--accent-fill);
+	color: var(--on-accent);
+}
+
+.soundcloud-account-chip.add {
+	padding-left: 10px;
+	color: var(--text-secondary);
+}
+
+.soundcloud-account-chip.add.active {
+	color: var(--on-accent);
+}
+
+.soundcloud-account-chip svg {
+	width: 14px;
+	height: 14px;
+	flex: none;
+}
+
+.artwork.tiny-avatar {
+	width: 22px;
+	height: 22px;
+	flex: none;
+}
+
+/* The account whose likes and playlists are shown. */
+.soundcloud-account {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	padding: 12px 0 2px;
+}
+
+.artwork.soundcloud-avatar {
+	width: 44px;
+	height: 44px;
+}
+
+.soundcloud-account-text {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-width: 0;
+}
+
+.soundcloud-account-name {
+	font-size: 15px;
+	font-weight: 600;
+}
+
+.soundcloud-account-url {
+	color: var(--text-tertiary);
+	font-size: 12px;
+}
+
+.soundcloud-account-form .soundcloud-bar {
+	width: min(560px, 100%);
+}
+
+.soundcloud-account-form .soundcloud-bar .button {
+	margin-top: 0;
+}
+
+.soundcloud-account-form p {
+	max-width: 520px;
+}
+
+.soundcloud-error {
+	color: var(--danger-text);
+	font-size: 13px;
+}
+
+.button .spinner {
+	width: 14px;
+	height: 14px;
+	border-color: color-mix(in srgb, currentColor 35%, transparent);
+	border-top-color: currentColor;
+}
+
+.soundcloud-section-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	margin: 26px 0 10px;
+}
+
+.soundcloud-section-head .section-title {
+	margin: 0;
+}
+
+.soundcloud-note {
+	margin: -4px 0 8px;
+	color: var(--text-tertiary);
+	font-size: 12px;
+}
+
+.spinner.soundcloud-more {
+	width: 14px;
+	height: 14px;
+	margin-left: 10px;
+	vertical-align: middle;
+}
+
+.soundcloud-retry {
+	margin-left: 8px;
+	color: var(--accent-text);
+	font-weight: 600;
+}
+
+.soundcloud-grid {
+	padding-top: 4px;
+}
+
+.row-action.saved:disabled {
+	color: var(--accent-text);
+	opacity: 1;
+}
+
+.lead-now .spinner {
+	width: 16px;
+	height: 16px;
+}
+
+.spinner.large {
+	width: 26px;
+	height: 26px;
+	border-width: 3px;
+	margin-bottom: 6px;
+}
+
+.play-button .spinner {
+	width: 16px;
+	height: 16px;
+	border-color: color-mix(in srgb, var(--bg) 35%, transparent);
+	border-top-color: var(--bg);
+}
+
 /* ----- Card grids ----- */
 
 .card-grid {

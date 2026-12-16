@@ -5,6 +5,7 @@
 pub mod artist;
 pub mod playlist;
 pub mod queue;
+pub mod soundcloud;
 pub mod theme;
 pub mod track;
 
@@ -13,11 +14,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use artist::{ARTIST_IMAGE_RETRY_SECS, ARTIST_LOOKUP_VERSION, ArtistImage, artist_key};
 pub use playlist::{Playlist, PlaylistError, PlaylistId, PlaylistStore};
 pub use queue::{PlaybackQueue, PreviousAction, RepeatMode};
+pub use soundcloud::SoundCloudAccount;
 pub use theme::ThemeMode;
 pub use track::{
 	AlbumSummary, ArtistSummary, ArtworkAsset, ArtworkId, MAX_DURATION_SECS, SortField, SortOrder, Track, TrackId,
-	VARIOUS_ARTISTS, album_summaries, artist_summaries, contains_ignore_case, format_duration, normalize_query,
-	sanitize_duration_secs, sorted_tracks,
+	TrackSource, VARIOUS_ARTISTS, album_summaries, artist_summaries, contains_ignore_case, format_duration,
+	normalize_query, sanitize_duration_secs, sorted_tracks,
 };
 
 /// Current time in seconds since the Unix epoch (0 if the system clock is before 1970).

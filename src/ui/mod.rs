@@ -13,6 +13,7 @@ mod now_playing;
 mod player_bar;
 mod queue_drawer;
 mod sidebar;
+mod soundcloud;
 mod virtual_rows;
 mod widgets;
 

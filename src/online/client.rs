@@ -111,15 +111,29 @@ impl ArtistImageClient {
 	}
 }
 
-/// Sends the requests of every source, spaced by [`REQUEST_INTERVAL`].
+/// Sends the requests of every source, spaced by [`REQUEST_INTERVAL`] unless created with
+/// [`Http::unthrottled`].
 pub(super) struct Http {
 	agent: Agent,
+	/// Minimum pause between two requests.
+	interval: Duration,
 	/// When the last request was sent.
 	last_request: Mutex<Option<Instant>>,
 }
 
 impl Default for Http {
 	fn default() -> Self {
+		Self::with_interval(REQUEST_INTERVAL)
+	}
+}
+
+impl Http {
+	/// Sends requests without pausing between them, for requests the user is waiting for.
+	pub(super) fn unthrottled() -> Self {
+		Self::with_interval(Duration::ZERO)
+	}
+
+	fn with_interval(interval: Duration) -> Self {
 		let tls = TlsConfig::builder()
 			.provider(TlsProvider::NativeTls)
 			.root_certs(RootCerts::PlatformVerifier)
@@ -132,12 +146,11 @@ impl Default for Http {
 			.new_agent();
 		Self {
 			agent,
+			interval,
 			last_request: Mutex::new(None),
 		}
 	}
-}
 
-impl Http {
 	/// Sends a GET request for `url` with the `query` parameters and returns the body, which may
 	/// not exceed `limit` bytes.
 	pub(super) fn get(&self, url: &str, query: &[(&str, &str)], limit: u64) -> Result<Vec<u8>, LookupError> {
@@ -150,11 +163,14 @@ impl Http {
 		Ok(response.body_mut().with_config().limit(limit).read_to_vec()?)
 	}
 
-	/// Waits until [`REQUEST_INTERVAL`] has passed since the previous request.
+	/// Waits until the interval has passed since the previous request.
 	fn wait_for_turn(&self) {
+		if self.interval.is_zero() {
+			return;
+		}
 		let mut last = self.last_request.lock().unwrap_or_else(PoisonError::into_inner);
 		if let Some(previous) = *last {
-			let ready = previous + REQUEST_INTERVAL;
+			let ready = previous + self.interval;
 			let now = Instant::now();
 			if ready > now {
 				std::thread::sleep(ready - now);
