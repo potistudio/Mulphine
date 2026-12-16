@@ -4,10 +4,11 @@
 //! lifetime. The rest of the application talks to the worker through an [`AudioEngine`] handle,
 //! which sends [`AudioCommand`]s over a channel and reads the latest [`AudioSnapshot`].
 //!
-//! Streamed tracks ([`AudioSource::SoundCloud`]) are downloaded to a local file by a
-//! [`StreamFetcher`] on a thread of their own, so commands keep working meanwhile. They start
-//! playing once a few seconds of them are downloaded, and pause whenever playback catches up with
-//! the download; the snapshot reports [`AudioSnapshot::is_buffering`] while they wait.
+//! Streamed tracks ([`AudioSource::SoundCloud`], [`AudioSource::YouTube`]) are downloaded to a
+//! local file by a [`StreamFetcher`] on a thread of their own, so commands keep working meanwhile.
+//! They start playing once a few seconds of them are downloaded, and pause whenever playback
+//! catches up with the download; the snapshot reports [`AudioSnapshot::is_buffering`] while they
+//! wait.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -41,6 +42,8 @@ pub enum AudioSource {
 	File(PathBuf),
 	/// A SoundCloud track, by SoundCloud's id. It is downloaded by the engine's [`StreamFetcher`].
 	SoundCloud(u64),
+	/// The audio of a YouTube video, by YouTube's id. It is downloaded like a SoundCloud track.
+	YouTube(String),
 }
 
 /// A request for the audio worker.

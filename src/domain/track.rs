@@ -55,6 +55,13 @@ pub enum TrackSource {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		artwork_url: Option<String>,
 	},
+	/// A video streamed from YouTube, of which only the audio plays. [`Track::path`] is empty.
+	YouTube {
+		/// YouTube's id of the video (11 characters).
+		id: String,
+		/// Address of the video's page on youtube.com.
+		url: String,
+	},
 }
 
 impl TrackSource {
@@ -62,9 +69,36 @@ impl TrackSource {
 	pub fn is_file(&self) -> bool {
 		matches!(self, Self::File)
 	}
+
+	/// The track on its streaming service, or `None` for a file.
+	pub fn remote_id(&self) -> Option<RemoteId> {
+		match self {
+			Self::File => None,
+			Self::SoundCloud { id, .. } => Some(RemoteId::SoundCloud(*id)),
+			Self::YouTube { id, .. } => Some(RemoteId::YouTube(id.clone())),
+		}
+	}
 }
 
-/// A single song: an audio file in the library, or a track streamed from SoundCloud.
+/// A streamed track, as its service identifies it. Two tracks with equal ids play the same audio.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RemoteId {
+	/// SoundCloud's numeric id of a track.
+	SoundCloud(u64),
+	/// YouTube's id of a video.
+	YouTube(String),
+}
+
+impl std::fmt::Display for RemoteId {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::SoundCloud(id) => write!(f, "soundcloud:{id}"),
+			Self::YouTube(id) => write!(f, "youtube:{id}"),
+		}
+	}
+}
+
+/// A single song: an audio file in the library, or a track streamed from SoundCloud or YouTube.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Track {
 	pub id: TrackId,
@@ -90,8 +124,13 @@ impl Track {
 	pub fn soundcloud_id(&self) -> Option<u64> {
 		match self.source {
 			TrackSource::SoundCloud { id, .. } => Some(id),
-			TrackSource::File => None,
+			TrackSource::File | TrackSource::YouTube { .. } => None,
 		}
+	}
+
+	/// The track on its streaming service, or `None` for a file.
+	pub fn remote_id(&self) -> Option<RemoteId> {
+		self.source.remote_id()
 	}
 
 	/// Artist credited for the album: the album artist when present, otherwise the track artist.

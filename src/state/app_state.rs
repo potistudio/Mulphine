@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use crate::audio::{AudioBackend, AudioCommand, AudioSnapshot, AudioSource, NullAudioBackend, normalize_path};
 use crate::domain::{
-	AlbumSummary, ArtistSummary, ArtworkAsset, ArtworkId, PlaybackQueue, PlaylistStore, PreviousAction, RepeatMode,
-	SortField, SortOrder, SoundCloudAccount, ThemeMode, Track, TrackId, TrackSource, album_summaries, artist_summaries,
-	now_epoch_secs, sorted_tracks,
+	AlbumSummary, ArtistSummary, ArtworkAsset, ArtworkId, PlaybackQueue, PlaylistStore, PreviousAction, RemoteId,
+	RepeatMode, SortField, SortOrder, SoundCloudAccount, ThemeMode, Track, TrackId, TrackSource, YouTubeChannel,
+	album_summaries, artist_summaries, now_epoch_secs, sorted_tracks,
 };
 use crate::storage::{PersistedState, prune_unused_artworks};
 
@@ -57,9 +57,10 @@ fn needs_normalization(path: &Path) -> bool {
 
 /// Where the audio engine finds the audio of `track`.
 fn audio_source(track: &Track) -> AudioSource {
-	match track.source {
+	match &track.source {
 		TrackSource::File => AudioSource::File(track.path.clone()),
-		TrackSource::SoundCloud { id, .. } => AudioSource::SoundCloud(id),
+		TrackSource::SoundCloud { id, .. } => AudioSource::SoundCloud(*id),
+		TrackSource::YouTube { id, .. } => AudioSource::YouTube(id.clone()),
 	}
 }
 
@@ -92,6 +93,10 @@ pub struct AppState {
 	pub soundcloud_accounts: Vec<SoundCloudAccount>,
 	/// SoundCloud's id of the account shown; see [`Self::soundcloud_account`].
 	soundcloud_selected: Option<u64>,
+	/// YouTube channels whose playlists can be shown, in the order they were added.
+	pub youtube_channels: Vec<YouTubeChannel>,
+	/// YouTube's id of the channel shown; see [`Self::youtube_channel`].
+	youtube_selected: Option<String>,
 	/// Whether the user expects audio to be playing (the play/pause button state).
 	pub is_playing: bool,
 	/// The loaded track is a stream that is still being downloaded.
@@ -182,6 +187,8 @@ impl AppState {
 				state.soundcloud_accounts
 			},
 			soundcloud_selected: state.soundcloud_selected,
+			youtube_channels: state.youtube_channels,
+			youtube_selected: state.youtube_selected,
 			is_playing: false,
 			buffering: false,
 			position_secs: 0.0,
@@ -232,6 +239,8 @@ impl AppState {
 			sort_order: self.sort_order,
 			soundcloud_accounts: self.soundcloud_accounts.clone(),
 			soundcloud_selected: self.soundcloud_selected,
+			youtube_channels: self.youtube_channels.clone(),
+			youtube_selected: self.youtube_selected.clone(),
 			..PersistedState::default()
 		}
 	}
@@ -363,8 +372,7 @@ impl AppState {
 
 	// ----- Streamed tracks -----
 
-	/// Ids of the library and stream tracks, by SoundCloud id.
-	/// The SoundCloud tracks without artwork among the current track and the `ahead` tracks after
+	/// The streamed tracks without artwork among the current track and the `ahead` tracks after
 	/// it, in play order (shuffled or not, manually queued ones first).
 	pub fn streams_missing_artwork(&self, ahead: usize) -> Vec<TrackId> {
 		let queue = &self.queue;
@@ -377,31 +385,32 @@ impl AppState {
 			.copied()
 			.filter(|id| {
 				self.track(*id)
-					.is_some_and(|t| t.soundcloud_id().is_some() && t.artwork_id.is_none())
+					.is_some_and(|t| !t.source.is_file() && t.artwork_id.is_none())
 			})
 			.collect()
 	}
 
-	fn soundcloud_ids(&self) -> HashMap<u64, TrackId> {
+	/// Ids of the library and stream tracks, by their id on their streaming service.
+	fn remote_ids(&self) -> HashMap<RemoteId, TrackId> {
 		self.streams
 			.values()
 			.chain(self.tracks.values())
-			.filter_map(|t| Some((t.soundcloud_id()?, t.id)))
+			.filter_map(|t| Some((t.remote_id()?, t.id)))
 			.collect()
 	}
 
-	/// Makes SoundCloud tracks playable and returns their ids, in order.
+	/// Makes streamed tracks (from SoundCloud or YouTube) playable and returns their ids, in order.
 	///
 	/// A track that is already in the library or among the [`Self::streams`] keeps its id (and,
 	/// in the library, its place); the others are added to the streams, not to the library.
-	/// Tracks that are not from SoundCloud are left out.
-	pub fn add_soundcloud_tracks(&mut self, tracks: Vec<Track>) -> Vec<TrackId> {
-		let mut known = self.soundcloud_ids();
+	/// Tracks that are not streamed are left out.
+	pub fn add_stream_tracks(&mut self, tracks: Vec<Track>) -> Vec<TrackId> {
+		let mut known = self.remote_ids();
 		tracks
 			.into_iter()
 			.filter_map(|track| {
-				let soundcloud_id = track.soundcloud_id()?;
-				Some(*known.entry(soundcloud_id).or_insert_with(|| {
+				let remote_id = track.remote_id()?;
+				Some(*known.entry(remote_id).or_insert_with(|| {
 					let id = track.id;
 					self.streams.insert(id, track);
 					id
@@ -410,11 +419,11 @@ impl AppState {
 			.collect()
 	}
 
-	/// Adds a SoundCloud track to the library and returns its id, or `None` when it was already
-	/// there (or is not from SoundCloud). A stream track keeps its id, so the queue still finds it.
-	pub fn add_soundcloud_to_library(&mut self, track: Track) -> Option<TrackId> {
-		let soundcloud_id = track.soundcloud_id()?;
-		let mut track = match self.soundcloud_ids().get(&soundcloud_id) {
+	/// Adds a streamed track to the library and returns its id, or `None` when it was already
+	/// there (or is not streamed). A stream track keeps its id, so the queue still finds it.
+	pub fn add_stream_to_library(&mut self, track: Track) -> Option<TrackId> {
+		let remote_id = track.remote_id()?;
+		let mut track = match self.remote_ids().get(&remote_id) {
 			Some(id) if self.tracks.contains_key(id) => return None,
 			Some(id) => self.streams.remove(id)?,
 			None => track,
@@ -427,9 +436,9 @@ impl AppState {
 		Some(id)
 	}
 
-	/// Returns `true` when the SoundCloud track `soundcloud_id` is in the library.
-	pub fn has_soundcloud_track(&self, soundcloud_id: u64) -> bool {
-		self.tracks.values().any(|t| t.soundcloud_id() == Some(soundcloud_id))
+	/// Returns `true` when the streamed track `remote_id` is in the library.
+	pub fn has_stream_track(&self, remote_id: &RemoteId) -> bool {
+		self.tracks.values().any(|t| t.remote_id().as_ref() == Some(remote_id))
 	}
 
 	/// Gives a track artwork that was downloaded after the track was added. Returns `false` when
@@ -757,6 +766,50 @@ impl AppState {
 				.get(index)
 				.or_else(|| self.soundcloud_accounts.last());
 			self.soundcloud_selected = next.map(|a| a.id);
+		}
+	}
+
+	/// The YouTube channel whose playlists are shown: the selected one, or else the first.
+	pub fn youtube_channel(&self) -> Option<&YouTubeChannel> {
+		let selected = self.youtube_selected.as_deref();
+		self.youtube_channels
+			.iter()
+			.find(|c| Some(c.id.as_str()) == selected)
+			.or_else(|| self.youtube_channels.first())
+	}
+
+	/// Adds `channel` and shows it. A channel added before keeps its place and gets the fresh name
+	/// and picture.
+	pub fn add_youtube_channel(&mut self, channel: YouTubeChannel) {
+		self.youtube_selected = Some(channel.id.clone());
+		match self.youtube_channels.iter_mut().find(|c| c.id == channel.id) {
+			Some(known) => *known = channel,
+			None => self.youtube_channels.push(channel),
+		}
+	}
+
+	/// Shows the added channel `id`. Returns `false` when there is no such channel.
+	pub fn select_youtube_channel(&mut self, id: &str) -> bool {
+		let known = self.youtube_channels.iter().any(|c| c.id == id);
+		if known {
+			self.youtube_selected = Some(id.to_owned());
+		}
+		known
+	}
+
+	/// Removes the channel `id`. When it was shown, the next one (or else the previous one) is shown.
+	pub fn remove_youtube_channel(&mut self, id: &str) {
+		let Some(index) = self.youtube_channels.iter().position(|c| c.id == id) else {
+			return;
+		};
+		let shown = self.youtube_channel().is_some_and(|c| c.id == id);
+		self.youtube_channels.remove(index);
+		if shown {
+			let next = self
+				.youtube_channels
+				.get(index)
+				.or_else(|| self.youtube_channels.last());
+			self.youtube_selected = next.map(|c| c.id.clone());
 		}
 	}
 
@@ -1513,7 +1566,7 @@ mod tests {
 	#[test]
 	fn soundcloud_tracks_play_as_streams_outside_the_library() {
 		let (mut state, backend, _) = setup(1);
-		let ids = state.add_soundcloud_tracks(vec![soundcloud_track("One", 1), soundcloud_track("Two", 2)]);
+		let ids = state.add_stream_tracks(vec![soundcloud_track("One", 1), soundcloud_track("Two", 2)]);
 		assert_eq!(ids.len(), 2);
 		assert_eq!(state.tracks.len(), 1, "streams stay out of the library");
 		assert_eq!(state.streams.len(), 2);
@@ -1529,13 +1582,13 @@ mod tests {
 		)));
 
 		// Finding the same tracks again keeps their ids, and the queue still plays them.
-		let again = state.add_soundcloud_tracks(vec![soundcloud_track("Two", 2), soundcloud_track("Three", 3)]);
+		let again = state.add_stream_tracks(vec![soundcloud_track("Two", 2), soundcloud_track("Three", 3)]);
 		assert_eq!(again[0], ids[1]);
 		assert_eq!(state.streams.len(), 3);
 		state.play_next(again[1]);
 		assert_eq!(state.queue.up_next, [again[1]]);
 		assert!(
-			state.add_soundcloud_tracks(vec![track("Local", "A", "B")]).is_empty(),
+			state.add_stream_tracks(vec![track("Local", "A", "B")]).is_empty(),
 			"files are imported, not streamed"
 		);
 	}
@@ -1543,7 +1596,7 @@ mod tests {
 	#[test]
 	fn buffering_follows_the_engine_and_failed_downloads_count_as_failures() {
 		let (mut state, backend, _) = setup(0);
-		let ids = state.add_soundcloud_tracks(vec![soundcloud_track("One", 1), soundcloud_track("Two", 2)]);
+		let ids = state.add_stream_tracks(vec![soundcloud_track("One", 1), soundcloud_track("Two", 2)]);
 		state.play_tracks(&ids, 0);
 		let buffering = AudioSnapshot {
 			current_track_id: Some(ids[0]),
@@ -1587,7 +1640,7 @@ mod tests {
 	#[test]
 	fn a_stream_after_a_file_is_downloaded_ahead_at_once() {
 		let (mut state, backend, files) = setup(1);
-		let streams = state.add_soundcloud_tracks(vec![soundcloud_track("Next", 5)]);
+		let streams = state.add_stream_tracks(vec![soundcloud_track("Next", 5)]);
 		state.play_tracks(&[files[0], streams[0]], 0);
 		let commands = backend.take();
 		assert!(commands.iter().any(loaded(files[0])));
@@ -1606,7 +1659,7 @@ mod tests {
 	#[test]
 	fn artwork_is_wanted_for_the_streams_about_to_play_in_play_order() {
 		let (mut state, _backend, files) = setup(1);
-		let streams = state.add_soundcloud_tracks((0..30).map(|i| soundcloud_track(&format!("S{i}"), i)).collect());
+		let streams = state.add_stream_tracks((0..30).map(|i| soundcloud_track(&format!("S{i}"), i)).collect());
 		let mut list = files.clone();
 		list.extend(&streams);
 		state.play_tracks(&list, 0);
@@ -1633,28 +1686,28 @@ mod tests {
 	#[test]
 	fn soundcloud_tracks_join_the_library_with_their_queue_id() {
 		let (mut state, _backend, _) = setup(0);
-		let ids = state.add_soundcloud_tracks(vec![soundcloud_track("One", 1)]);
+		let ids = state.add_stream_tracks(vec![soundcloud_track("One", 1)]);
 		state.play_tracks(&ids, 0);
 		let rev = state.library_rev();
 
-		let added = state.add_soundcloud_to_library(soundcloud_track("One", 1));
+		let added = state.add_stream_to_library(soundcloud_track("One", 1));
 		assert_eq!(added, Some(ids[0]), "the stream moves into the library");
 		assert!(state.streams.is_empty());
 		assert_eq!(state.track_order, ids);
-		assert!(state.has_soundcloud_track(1));
+		assert!(state.has_stream_track(&RemoteId::SoundCloud(1)));
 		assert_ne!(state.library_rev(), rev);
 		assert_eq!(state.current_track().map(|t| t.id), Some(ids[0]));
 
-		assert_eq!(state.add_soundcloud_to_library(soundcloud_track("One again", 1)), None);
-		let fresh = state.add_soundcloud_to_library(soundcloud_track("Two", 2)).unwrap();
-		assert_eq!(state.add_soundcloud_tracks(vec![soundcloud_track("Two", 2)]), [fresh]);
-		assert!(state.add_soundcloud_to_library(track("Local", "A", "B")).is_none());
+		assert_eq!(state.add_stream_to_library(soundcloud_track("One again", 1)), None);
+		let fresh = state.add_stream_to_library(soundcloud_track("Two", 2)).unwrap();
+		assert_eq!(state.add_stream_tracks(vec![soundcloud_track("Two", 2)]), [fresh]);
+		assert!(state.add_stream_to_library(track("Local", "A", "B")).is_none());
 	}
 
 	#[test]
 	fn downloaded_artwork_is_attached_once() {
 		let (mut state, _backend, _) = setup(0);
-		let ids = state.add_soundcloud_tracks(vec![soundcloud_track("One", 1)]);
+		let ids = state.add_stream_tracks(vec![soundcloud_track("One", 1)]);
 		state.take_artworks_dirty();
 		let asset = ArtworkAsset {
 			data_uri: "data:".into(),
@@ -1670,8 +1723,7 @@ mod tests {
 	#[test]
 	fn queued_streams_survive_a_restart() {
 		let (mut state, _backend, library) = setup(1);
-		let streams =
-			state.add_soundcloud_tracks(vec![soundcloud_track("Queued", 1), soundcloud_track("Forgotten", 2)]);
+		let streams = state.add_stream_tracks(vec![soundcloud_track("Queued", 1), soundcloud_track("Forgotten", 2)]);
 		state.play_tracks(&library, 0);
 		state.add_to_queue(streams[0]);
 
@@ -1686,5 +1738,90 @@ mod tests {
 		assert_eq!(restored.queue.up_next, [streams[0]]);
 		assert_eq!(restored.track(streams[0]).map(|t| t.title.as_str()), Some("Queued"));
 		assert_eq!(restored.to_persisted(), persisted);
+	}
+
+	/// A video streamed from YouTube with YouTube's id `youtube_id`.
+	fn youtube_track(title: &str, youtube_id: &str) -> Track {
+		let mut t = track(title, "Channel", title);
+		t.path = std::path::PathBuf::new();
+		t.source = TrackSource::YouTube {
+			id: youtube_id.to_owned(),
+			url: format!("https://www.youtube.com/watch?v={youtube_id}"),
+		};
+		t
+	}
+
+	#[test]
+	fn youtube_videos_play_as_streams_beside_soundcloud_tracks() {
+		let (mut state, backend, _) = setup(0);
+		let ids = state.add_stream_tracks(vec![
+			youtube_track("Video", "ZRtdQ81jPUQ"),
+			soundcloud_track("Track", 1),
+		]);
+		assert_eq!(state.streams.len(), 2);
+		assert_eq!(
+			state.add_stream_tracks(vec![youtube_track("Again", "ZRtdQ81jPUQ")]),
+			[ids[0]],
+			"the same video keeps its id"
+		);
+		state.play_tracks(&ids, 0);
+		let loaded = backend.take().into_iter().find_map(|command| match command {
+			AudioCommand::LoadAndPlay { source, .. } => Some(source),
+			_ => None,
+		});
+		assert_eq!(loaded, Some(AudioSource::YouTube("ZRtdQ81jPUQ".to_owned())));
+		assert!(state.buffering, "a video downloads first");
+		assert_eq!(state.streams_missing_artwork(5), ids);
+
+		assert_eq!(
+			state.add_stream_to_library(youtube_track("Video", "ZRtdQ81jPUQ")),
+			Some(ids[0])
+		);
+		assert!(state.has_stream_track(&RemoteId::YouTube("ZRtdQ81jPUQ".to_owned())));
+		assert!(!state.has_stream_track(&RemoteId::SoundCloud(1)));
+	}
+
+	fn youtube_channel(id: &str, name: &str) -> YouTubeChannel {
+		YouTubeChannel {
+			id: id.to_owned(),
+			name: name.to_owned(),
+			url: format!("https://www.youtube.com/channel/{id}"),
+			avatar_url: None,
+		}
+	}
+
+	#[test]
+	fn youtube_channels_are_added_switched_removed_and_saved() {
+		let mut state = AppState::headless();
+		assert_eq!(state.youtube_channel(), None);
+		state.add_youtube_channel(youtube_channel("UC1", "a"));
+		state.add_youtube_channel(youtube_channel("UC2", "b"));
+		state.add_youtube_channel(youtube_channel("UC3", "c"));
+		assert_eq!(state.youtube_channel().map(|c| c.id.as_str()), Some("UC3"));
+		state.add_youtube_channel(youtube_channel("UC1", "renamed"));
+		let names: Vec<&str> = state.youtube_channels.iter().map(|c| c.name.as_str()).collect();
+		assert_eq!(names, ["renamed", "b", "c"], "adding again refreshes it in place");
+
+		assert!(state.select_youtube_channel("UC2"));
+		assert!(!state.select_youtube_channel("UC99"));
+		let persisted = state.to_persisted();
+		let restored = AppState::from_persisted(persisted.clone(), HashMap::new(), Arc::new(NullAudioBackend));
+		assert_eq!(restored.youtube_channel().map(|c| c.id.as_str()), Some("UC2"));
+		assert_eq!(restored.to_persisted(), persisted);
+
+		state.remove_youtube_channel("UC2");
+		assert_eq!(
+			state.youtube_channel().map(|c| c.id.as_str()),
+			Some("UC3"),
+			"the next one is shown"
+		);
+		state.remove_youtube_channel("UC3");
+		assert_eq!(
+			state.youtube_channel().map(|c| c.id.as_str()),
+			Some("UC1"),
+			"or else the previous one"
+		);
+		state.remove_youtube_channel("UC1");
+		assert_eq!(state.youtube_channel(), None);
 	}
 }

@@ -23,12 +23,13 @@ use super::sidebar::Sidebar;
 use super::soundcloud::SoundCloudView;
 use super::widgets::TrackRows;
 use super::window_background;
+use super::youtube::YouTubeView;
 use crate::audio::metadata::FALLBACK_ACCENT_RGB;
 use crate::audio::{AudioBackend, AudioEngine, read_track_metadata, scan_paths};
 use crate::domain::{
 	AlbumSummary, ArtistImage, ArtistSummary, ArtworkAsset, ArtworkId, PlaylistId, ThemeMode, TrackId, sorted_tracks,
 };
-use crate::online::SoundCloudStreams;
+use crate::online::Streams;
 use crate::state::AppState;
 use crate::storage::{
 	PersistedState, StoragePaths, load_artist_images_from, load_artworks_from, load_state_from,
@@ -74,6 +75,10 @@ pub enum Route {
 	SoundCloud,
 	/// A SoundCloud playlist, by SoundCloud's id.
 	SoundCloudPlaylist(u64),
+	/// Search and play the audio of videos on YouTube.
+	YouTube,
+	/// A YouTube playlist, by YouTube's id.
+	YouTubePlaylist(String),
 }
 
 /// Dialog shown above the whole window.
@@ -247,6 +252,8 @@ pub struct Ctx {
 	artist_images_dirty: CopyValue<bool>,
 	/// The SoundCloud page: the last search and its results, kept while other pages are shown.
 	pub soundcloud: Signal<SoundCloudView>,
+	/// The YouTube page: the last search and its results, kept while other pages are shown.
+	pub youtube: Signal<YouTubeView>,
 	/// Volume applied by a keyboard shortcut but not stored in the state yet.
 	pub pending_volume: Signal<Option<f32>>,
 	/// Identifies the latest scheduled volume commit; older ones are skipped.
@@ -989,6 +996,7 @@ fn create_ctx(engine: AudioEngine) -> (Ctx, Option<StoragePaths>, Vec<String>) {
 		artist_images: Signal::new(artist_images),
 		artist_images_dirty: CopyValue::new(artist_images_dirty),
 		soundcloud: Signal::new(SoundCloudView::default()),
+		youtube: Signal::new(YouTubeView::default()),
 		pending_volume: Signal::new(None),
 		volume_seq: CopyValue::new(0),
 		saver: CopyValue::new(None),
@@ -1122,7 +1130,7 @@ pub fn App() -> Element {
 	let engine = use_hook(|| {
 		// Streamed tracks are downloaded to the cache folder, or to a temporary one without it.
 		let cache = StoragePaths::default_cache_dir().unwrap_or_else(std::env::temp_dir);
-		AudioEngine::with_streams(Arc::new(SoundCloudStreams::new(cache.join("soundcloud"))))
+		AudioEngine::with_streams(Arc::new(Streams::new(&cache)))
 	});
 	let ctx = use_hook(|| {
 		let (ctx, paths, warnings) = create_ctx(engine.clone());
@@ -1156,7 +1164,7 @@ pub fn App() -> Element {
 	});
 	use_context_provider(|| ctx);
 	use_artwork_server(ctx);
-	super::soundcloud::use_queue_artwork(ctx);
+	super::streaming::use_queue_artwork(ctx);
 	use_hook(|| {
 		spawn(run_playback_poller(ctx, engine.clone()));
 		spawn(run_keyboard(ctx));

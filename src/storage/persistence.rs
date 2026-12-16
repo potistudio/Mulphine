@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::{
 	ArtistImage, ArtworkAsset, ArtworkId, PlaybackQueue, Playlist, SortField, SortOrder, SoundCloudAccount, ThemeMode,
-	Track, TrackId, artist_key, now_epoch_secs, sanitize_duration_secs,
+	Track, TrackId, YouTubeChannel, artist_key, now_epoch_secs, sanitize_duration_secs,
 };
 
 /// Version of the [`PersistedState`] layout written by this build.
@@ -64,6 +64,12 @@ pub struct PersistedState {
 	/// The only account of earlier builds, read to carry it over and never written.
 	#[serde(skip_serializing)]
 	pub soundcloud_account: Option<SoundCloudAccount>,
+	/// YouTube channels whose playlists can be shown, in the order they were added.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	pub youtube_channels: Vec<YouTubeChannel>,
+	/// YouTube's id of the channel shown, one of `youtube_channels`.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub youtube_selected: Option<String>,
 }
 
 impl Default for PersistedState {
@@ -82,6 +88,8 @@ impl Default for PersistedState {
 			soundcloud_accounts: Vec::new(),
 			soundcloud_selected: None,
 			soundcloud_account: None,
+			youtube_channels: Vec::new(),
+			youtube_selected: None,
 		}
 	}
 }

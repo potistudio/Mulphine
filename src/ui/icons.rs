@@ -405,6 +405,16 @@ pub fn cloud() -> Element {
 	}
 }
 
+/// A video: a screen with a play mark.
+pub fn video() -> Element {
+	rsx! {
+		Svg {
+			rect { x: "3", y: "5.5", width: "18", height: "13", rx: "3.5" }
+			path { d: "M10.4 9.6v4.8l4.2-2.4-4.2-2.4Z" }
+		}
+	}
+}
+
 /// Placeholder used where a track or album has no artwork.
 pub fn disc() -> Element {
 	rsx! {

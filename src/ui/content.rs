@@ -13,6 +13,7 @@ use super::widgets::{
 	ArtistArtwork, Artwork, ImportButton, ImportKind, PlaylistSlot, RowLead, TRACK_ROW_HEIGHT, TrackListHeader,
 	TrackRow, TrackRows, summary_line, use_drag_state, use_playback_marker,
 };
+use super::youtube::{YouTubePage, YouTubePlaylistPage};
 use crate::domain::{
 	AlbumSummary, ArtistSummary, ArtworkId, PlaylistId, SortField, SortOrder, Track, TrackId, artist_key,
 	contains_ignore_case, normalize_query,
@@ -66,7 +67,11 @@ pub fn Content() -> Element {
 					SearchResults {}
 				} else if library_empty() && !matches!(
 					route,
-					Route::PlaylistDetail(_) | Route::SoundCloud | Route::SoundCloudPlaylist(_)
+					Route::PlaylistDetail(_)
+						| Route::SoundCloud
+						| Route::SoundCloudPlaylist(_)
+						| Route::YouTube
+						| Route::YouTubePlaylist(_)
 				) {
 					EmptyLibrary {}
 				} else {
@@ -95,6 +100,12 @@ pub fn Content() -> Element {
 							},
 							Route::SoundCloudPlaylist(id) => rsx! {
 								SoundCloudPlaylistPage { id }
+							},
+							Route::YouTube => rsx! {
+								YouTubePage {}
+							},
+							Route::YouTubePlaylist(id) => rsx! {
+								YouTubePlaylistPage { id }
 							},
 						}
 					}
@@ -829,6 +840,12 @@ fn EmptyLibrary() -> Element {
 						onclick: move |_| ctx.navigate(Route::SoundCloud),
 						{icons::cloud()}
 						span { "SoundCloud で探す" }
+					}
+					button {
+						class: "button secondary large",
+						onclick: move |_| ctx.navigate(Route::YouTube),
+						{icons::video()}
+						span { "YouTube で探す" }
 					}
 				}
 				if importing {

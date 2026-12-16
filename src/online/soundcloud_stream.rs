@@ -6,38 +6,25 @@
 //! the rest arrives. The file stays in the cache folder so that it plays at once next time; the
 //! cache keeps the most recently played tracks up to [`MAX_CACHE_BYTES`].
 
-use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::AtomicBool;
 
 use serde::Deserialize;
 
 use super::client::{Http, LookupError};
 use super::soundcloud_api::{self, MAX_RESPONSE_BYTES};
 use super::soundcloud_catalog::{ApiTrack, Codec, StreamKind, Transcoding};
+use super::stream_cache::{self, cache_error, download_in_order};
 use crate::audio::{AudioSource, StreamFetcher, StreamProgress};
 
-/// Most bytes the cache keeps. Older tracks are deleted beyond it.
+/// Most bytes a cache of streamed tracks keeps. Older tracks are deleted beyond it.
 pub const MAX_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
-/// Segments downloaded at the same time.
-const PARALLEL_SEGMENTS: usize = 8;
-/// Most segments downloaded ahead of the one being written, which bounds the memory in use.
-const SEGMENTS_AHEAD: usize = 16;
 /// Largest segment accepted, in bytes.
 const MAX_SEGMENT_BYTES: u64 = 32 * 1024 * 1024;
 /// Largest file of a progressive stream accepted, in bytes.
 const MAX_PROGRESSIVE_BYTES: u64 = 512 * 1024 * 1024;
-/// Partial downloads older than this are left over from a crash and deleted.
-const STALE_PART_AGE: Duration = Duration::from_secs(60 * 60);
-/// Extension of downloads that are not finished yet.
-const PART_EXTENSION: &str = "part";
-
-/// Keeps partial file names unique within the process.
-static PART_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Downloads SoundCloud tracks to a cache folder. Implements [`StreamFetcher`].
 pub struct SoundCloudStreams {
@@ -82,21 +69,15 @@ impl SoundCloudStreams {
 			soundcloud_api::get_json(&self.http, url, &query, MAX_RESPONSE_BYTES).map_err(describe)?;
 
 		fs::create_dir_all(&self.dir).map_err(|err| cache_error(&err))?;
-		let sequence = PART_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-		let part = self
-			.dir
-			.join(format!("{id}.{}-{sequence}.{PART_EXTENSION}", std::process::id()));
+		let name = format!("{id}.{}", codec.extension());
+		let part = stream_cache::part_path(&self.dir, &name);
 		let written = match kind {
 			StreamKind::Progressive => self.write_progressive(&stream.url, &part),
 			StreamKind::Hls => self.write_hls(&stream.url, &part, progress, cancelled),
 		};
-		let path = self.dir.join(format!("{id}.{}", codec.extension()));
-		let result = written.and_then(|()| fs::rename(&part, &path).map_err(|err| cache_error(&err)));
-		if result.is_err() {
-			let _ = fs::remove_file(&part);
-		}
-		result?;
-		self.evict(&path);
+		let path = self.dir.join(name);
+		stream_cache::complete(&part, &path, written)?;
+		stream_cache::evict(&self.dir, self.max_bytes, &path);
 		Ok(path)
 	}
 
@@ -127,7 +108,7 @@ impl SoundCloudStreams {
 		download_in_order(
 			&items,
 			cancelled,
-			|index| self.http.get(items[index].0, &[], MAX_SEGMENT_BYTES),
+			|index| self.http.get(items[index].0, &[], MAX_SEGMENT_BYTES).map_err(describe),
 			|index, data| {
 				file.write_all(data)
 					.and_then(|()| file.flush())
@@ -138,41 +119,6 @@ impl SoundCloudStreams {
 				Ok(())
 			},
 		)
-	}
-
-	/// Deletes the least recently played tracks beyond the size limit, and partial downloads left
-	/// over from a crash. `keep` stays even when it alone exceeds the limit.
-	fn evict(&self, keep: &Path) {
-		let Ok(entries) = fs::read_dir(&self.dir) else {
-			return;
-		};
-		let now = SystemTime::now();
-		let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
-		for entry in entries.flatten() {
-			let path = entry.path();
-			let Ok(metadata) = entry.metadata() else {
-				continue;
-			};
-			if !metadata.is_file() {
-				continue;
-			}
-			let modified = metadata.modified().unwrap_or(now);
-			if path.extension().is_some_and(|ext| ext == PART_EXTENSION) {
-				if now.duration_since(modified).is_ok_and(|age| age > STALE_PART_AGE) {
-					let _ = fs::remove_file(&path);
-				}
-				continue;
-			}
-			files.push((modified, metadata.len(), path));
-		}
-		files.sort_by_key(|(modified, _, _)| std::cmp::Reverse(*modified));
-		let mut total = 0_u64;
-		for (_, size, path) in files {
-			total = total.saturating_add(size);
-			if total > self.max_bytes && path != keep {
-				let _ = fs::remove_file(&path);
-			}
-		}
 	}
 }
 
@@ -187,10 +133,7 @@ impl StreamFetcher for SoundCloudStreams {
 			return Err("この曲はストリーミング再生に対応していません".to_owned());
 		};
 		if let Some(path) = self.cached(id) {
-			// Marks the track as recently played, so the cache keeps it longest.
-			if let Ok(file) = File::options().write(true).open(&path) {
-				let _ = file.set_modified(SystemTime::now());
-			}
+			stream_cache::touch(&path);
 			return Ok(path);
 		}
 		self.download(id, progress, cancelled)
@@ -221,10 +164,6 @@ fn describe(err: LookupError) -> String {
 		}
 		err => format!("SoundCloud から曲を取得できませんでした: {err}"),
 	}
-}
-
-fn cache_error(err: &io::Error) -> String {
-	format!("ダウンロードした曲を保存できませんでした: {err}")
 }
 
 /// The files of an HLS media playlist, as absolute addresses.
@@ -326,107 +265,8 @@ fn resolve_url(base: &str, reference: &str) -> String {
 	}
 }
 
-/// Progress shared by the threads of [`download_in_order`].
-struct Progress<E> {
-	/// Next index to download.
-	next: usize,
-	/// Index of the next item to write.
-	written: usize,
-	/// Downloaded items that wait for the ones before them.
-	done: BTreeMap<usize, Vec<u8>>,
-	error: Option<E>,
-	/// Set when the download stops early.
-	stopped: bool,
-}
-
-/// Downloads `items` with [`PARALLEL_SEGMENTS`] threads and hands them to `write` in order, with
-/// their index.
-///
-/// Stops at the first error, or with an error once `cancelled` is set.
-fn download_in_order<T: Sync>(
-	items: &[T],
-	cancelled: &AtomicBool,
-	get: impl Fn(usize) -> Result<Vec<u8>, LookupError> + Sync,
-	mut write: impl FnMut(usize, &[u8]) -> Result<(), String>,
-) -> Result<(), String> {
-	let progress = Mutex::new(Progress {
-		next: 0,
-		written: 0,
-		done: BTreeMap::new(),
-		error: None,
-		stopped: false,
-	});
-	let changed = Condvar::new();
-	let lock = || progress.lock().unwrap_or_else(PoisonError::into_inner);
-	let stop = || {
-		lock().stopped = true;
-		changed.notify_all();
-	};
-	std::thread::scope(|scope| {
-		for _ in 0..PARALLEL_SEGMENTS.min(items.len()) {
-			scope.spawn(|| {
-				loop {
-					let index = {
-						let mut state = changed
-							.wait_while(lock(), |p| {
-								!p.stopped
-									&& p.error.is_none()
-									&& p.next < items.len()
-									&& p.next >= p.written + SEGMENTS_AHEAD
-							})
-							.unwrap_or_else(PoisonError::into_inner);
-						if state.stopped || state.error.is_some() || state.next >= items.len() {
-							return;
-						}
-						state.next += 1;
-						state.next - 1
-					};
-					let result = if cancelled.load(Ordering::Relaxed) {
-						Err(None)
-					} else {
-						get(index).map_err(Some)
-					};
-					let mut state = lock();
-					match result {
-						Ok(bytes) => {
-							state.done.insert(index, bytes);
-						}
-						Err(err) => {
-							state.error.get_or_insert(err);
-						}
-					}
-					drop(state);
-					changed.notify_all();
-				}
-			});
-		}
-
-		let outcome = (|| {
-			for index in 0..items.len() {
-				let bytes = {
-					let mut state = changed
-						.wait_while(lock(), |p| p.error.is_none() && !p.done.contains_key(&index))
-						.unwrap_or_else(PoisonError::into_inner);
-					if let Some(err) = state.error.take() {
-						return Err(err.map_or_else(|| "曲のダウンロードを中止しました".to_owned(), describe));
-					}
-					state.written = index + 1;
-					state.done.remove(&index).unwrap_or_default()
-				};
-				changed.notify_all();
-				write(index, &bytes)?;
-			}
-			Ok(())
-		})();
-		stop();
-		outcome
-	})
-}
-
 #[cfg(test)]
 mod tests {
-	use std::sync::atomic::AtomicUsize;
-
 	use super::*;
 
 	const BASE: &str = "https://cdn.example.com/aac_160k/abc/playlist.m3u8?expires=1&Signature=x";
@@ -529,93 +369,13 @@ mod tests {
 	}
 
 	#[test]
-	fn segments_are_written_in_order() {
-		let items: Vec<usize> = (0..40).collect();
-		let mut out = Vec::new();
-		let result = download_in_order(
-			&items,
-			&AtomicBool::new(false),
-			|index| {
-				// Later segments finish first.
-				std::thread::sleep(Duration::from_millis((40 - index as u64) % 7));
-				Ok(vec![index as u8])
-			},
-			|index, bytes| {
-				assert_eq!(bytes, [index as u8]);
-				out.extend_from_slice(bytes);
-				Ok(())
-			},
-		);
-		assert_eq!(result, Ok(()));
-		assert_eq!(out, (0..40).map(|i| i as u8).collect::<Vec<_>>());
-	}
-
-	#[test]
-	fn a_failed_or_cancelled_download_stops_early() {
-		let items: Vec<usize> = (0..100).collect();
-		let requests = AtomicUsize::new(0);
-		let result = download_in_order(
-			&items,
-			&AtomicBool::new(false),
-			|index| {
-				requests.fetch_add(1, Ordering::Relaxed);
-				if index == 3 {
-					Err(LookupError::Http(ureq::Error::StatusCode(404)))
-				} else {
-					Ok(vec![0])
-				}
-			},
-			|_, _| Ok(()),
-		);
-		assert!(result.is_err());
-		assert!(
-			requests.load(Ordering::Relaxed) <= 3 + SEGMENTS_AHEAD + PARALLEL_SEGMENTS,
-			"no segment far beyond the failure is requested"
-		);
-
-		let cancelled = AtomicBool::new(true);
-		let result = download_in_order(&items, &cancelled, |_| Ok(vec![0]), |_, _| Ok(()));
-		assert_eq!(result, Err("曲のダウンロードを中止しました".to_owned()));
-
-		let result = download_in_order(
-			&items,
-			&AtomicBool::new(false),
-			|_| Ok(vec![0]),
-			|_, _| Err("disk full".into()),
-		);
-		assert_eq!(result, Err("disk full".to_owned()), "a failed write stops the threads");
-	}
-
-	#[test]
-	fn the_cache_keeps_the_most_recent_tracks_and_drops_stale_parts() {
+	fn cached_tracks_are_found_by_id_in_either_format() {
 		let dir = tempfile::tempdir().unwrap();
-		let mut streams = SoundCloudStreams::new(dir.path().to_owned());
-		streams.max_bytes = 10;
-		let now = SystemTime::now();
-		let write = |name: &str, len: usize, age_secs: u64| {
-			let path = dir.path().join(name);
-			fs::write(&path, vec![0; len]).unwrap();
-			let file = File::options().write(true).open(&path).unwrap();
-			file.set_modified(now - Duration::from_secs(age_secs)).unwrap();
-			path
-		};
-		let newest = write("1.m4a", 4, 0);
-		let middle = write("2.mp3", 4, 10);
-		let oldest = write("3.m4a", 4, 20);
-		let stale_part = write("4.m4a-1-1.part", 4, 2 * 60 * 60);
-		let fresh_part = write("5.m4a-1-2.part", 4, 0);
-
-		streams.evict(&newest);
-		assert!(newest.exists() && middle.exists());
-		assert!(!oldest.exists(), "beyond the limit");
-		assert!(!stale_part.exists(), "left over from a crash");
-		assert!(fresh_part.exists(), "may still be downloading");
-		assert_eq!(streams.cached(2), Some(middle));
-		assert_eq!(streams.cached(3), None);
-
-		let huge = write("6.m4a", 50, 0);
-		streams.evict(&huge);
-		assert!(huge.exists(), "the track just downloaded stays");
+		let streams = SoundCloudStreams::new(dir.path().to_owned());
+		fs::write(dir.path().join("2.mp3"), b"x").unwrap();
+		fs::write(dir.path().join("3.m4a-1-1.part"), b"x").unwrap();
+		assert_eq!(streams.cached(2), Some(dir.path().join("2.mp3")));
+		assert_eq!(streams.cached(3), None, "a partial download is not cached");
 	}
 
 	/// Run with `cargo test -- --ignored soundcloud_stream` to download a track from the live

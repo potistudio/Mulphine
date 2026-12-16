@@ -1,12 +1,10 @@
 //! The SoundCloud pages: searching SoundCloud, opening track and playlist addresses, the public
 //! likes and playlists of an account, and playing, queueing, or saving what was found.
 //!
-//! Found tracks are played without entering the library ([`AppState::streams`]) until the user
-//! adds them. Their artwork is downloaded in the background once they are played or added.
-//!
-//! [`AppState::streams`]: crate::state::AppState::streams
+//! Found tracks are played without entering the library until the user adds them (see
+//! [`super::streaming`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -14,17 +12,14 @@ use dioxus::prelude::*;
 
 use super::app::{Ctx, Route, ToastKind, use_ctx};
 use super::icons;
-use super::virtual_rows::{VirtualRowGroup, use_virtual_rows};
-use super::widgets::{Equalizer, TRACK_ROW_HEIGHT, summary_line};
-use crate::domain::{SoundCloudAccount, TrackId, TrackSource, format_duration};
+use super::streaming::{self, Avatar, Failure, Loading, Remote, RowAction, StreamList};
+use super::widgets::summary_line;
+use crate::domain::{SoundCloudAccount, TrackId};
 use crate::online::{
 	AccountPlaylists, CachedAccount, LookupError, Opened, SoundCloudAccountCache, SoundCloudCatalog,
 	SoundCloudPlaylist, SoundCloudTrack, is_soundcloud_url,
 };
 use crate::storage::StoragePaths;
-
-/// Tracks after the current one whose artwork is downloaded ahead of their turn.
-const ARTWORK_AHEAD: usize = 20;
 
 /// What the SoundCloud pages show, kept while other pages are shown.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -118,19 +113,6 @@ pub enum SoundCloudTab {
 	Playlists,
 }
 
-/// Something loaded from SoundCloud.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum Remote<T> {
-	/// Not requested yet.
-	#[default]
-	Idle,
-	/// Requested by the load with this sequence number.
-	Loading(u64),
-	Ready(T),
-	/// The request failed, with a message for the user.
-	Failed(String),
-}
-
 /// A SoundCloud playlist shown on its page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenPlaylist {
@@ -141,7 +123,7 @@ pub struct OpenPlaylist {
 }
 
 /// The catalog shared by every request, so that the client id is fetched once.
-fn catalog() -> Arc<SoundCloudCatalog> {
+pub(super) fn catalog() -> Arc<SoundCloudCatalog> {
 	static CATALOG: OnceLock<Arc<SoundCloudCatalog>> = OnceLock::new();
 	Arc::clone(CATALOG.get_or_init(|| Arc::new(SoundCloudCatalog::new())))
 }
@@ -637,7 +619,7 @@ impl Ctx {
 			.filter(|t| t.playable)
 			.map(SoundCloudTrack::to_track)
 			.collect();
-		self.mutate(|s| s.add_soundcloud_tracks(playable))
+		self.mutate(|s| s.add_stream_tracks(playable))
 	}
 
 	/// Plays the playable ones of `tracks`, starting at `tracks[index]`.
@@ -662,7 +644,7 @@ impl Ctx {
 		if !track.playable {
 			return;
 		}
-		let Some(&id) = self.mutate(|s| s.add_soundcloud_tracks(vec![track.to_track()])).first() else {
+		let Some(&id) = self.mutate(|s| s.add_stream_tracks(vec![track.to_track()])).first() else {
 			return;
 		};
 		if next {
@@ -674,71 +656,35 @@ impl Ctx {
 
 	/// Adds `track` to the library.
 	pub fn save_soundcloud(self, track: &SoundCloudTrack) {
-		match self.update(|s| s.add_soundcloud_to_library(track.to_track())) {
+		match self.update(|s| s.add_stream_to_library(track.to_track())) {
 			Some(id) => {
 				self.toast(
 					ToastKind::Success,
 					format!("「{}」をライブラリに追加しました", track.title),
 				);
 				// Library views show it whether or not it is queued.
-				self.fetch_soundcloud_artwork(vec![id]);
+				self.fetch_stream_artwork(vec![id]);
 			}
 			None => self.toast(ToastKind::Info, "この曲はすでにライブラリにあります"),
 		}
 	}
 
-	/// Downloads the artwork of the SoundCloud tracks `ids` that have none yet, one at a time, in
-	/// order.
-	fn fetch_soundcloud_artwork(self, ids: Vec<TrackId>) {
-		let state = self.state;
-		// SoundCloud's id and artwork address of a track still without artwork.
-		let missing = move |id: TrackId| {
-			let state = state.peek();
-			let track = state.track(id).filter(|t| t.artwork_id.is_none())?;
-			match &track.source {
-				TrackSource::SoundCloud { id, artwork_url, .. } => Some((*id, artwork_url.clone())),
-				TrackSource::File => None,
+	/// Does what a row of a list of SoundCloud tracks asks for.
+	fn soundcloud_row_action(self, tracks: &[SoundCloudTrack], action: RowAction) {
+		match action {
+			RowAction::Play(index) => self.play_soundcloud(tracks, index),
+			RowAction::Queue(index, next) => {
+				if let Some(track) = tracks.get(index) {
+					self.queue_soundcloud(track, next);
+				}
 			}
-		};
-		if !ids.iter().any(|id| missing(*id).is_some()) {
-			return;
+			RowAction::Save(index) => {
+				if let Some(track) = tracks.get(index) {
+					self.save_soundcloud(track);
+				}
+			}
 		}
-		Self::spawn_in_app(async move {
-			for id in ids {
-				// Another download may have finished it meanwhile.
-				let Some((soundcloud_id, artwork_url)) = missing(id) else {
-					continue;
-				};
-				let catalog = catalog();
-				let Ok(Ok(Some((artwork_id, asset)))) =
-					tokio::task::spawn_blocking(move || catalog.artwork(soundcloud_id, artwork_url.as_deref())).await
-				else {
-					continue;
-				};
-				// Saved, so that the queue and the library keep the artwork after a restart.
-				self.update(|s| s.attach_artwork(id, artwork_id, asset));
-			}
-		});
 	}
-}
-
-/// Downloads the artwork of the SoundCloud tracks about to play: the current one and the next
-/// [`ARTWORK_AHEAD`] in play order, whichever way they were queued. Each track is tried once per
-/// run of the app.
-pub fn use_queue_artwork(ctx: Ctx) {
-	let wanted = use_memo(move || ctx.state.read().streams_missing_artwork(ARTWORK_AHEAD));
-	let tried = use_hook(|| Rc::new(std::cell::RefCell::new(HashSet::<TrackId>::new())));
-	use_effect(move || {
-		let fresh: Vec<TrackId> = wanted
-			.read()
-			.iter()
-			.copied()
-			.filter(|id| tried.borrow_mut().insert(*id))
-			.collect();
-		if !fresh.is_empty() {
-			ctx.fetch_soundcloud_artwork(fresh);
-		}
-	});
 }
 
 /// The SoundCloud page: search, and the likes and playlists of the chosen account.
@@ -1088,20 +1034,6 @@ fn AccountForm(cancellable: bool) -> Element {
 	}
 }
 
-/// Picture of a SoundCloud account, or a placeholder.
-#[component]
-fn Avatar(url: Option<String>, class: String) -> Element {
-	rsx! {
-		div { class: "artwork round {class}",
-			if let Some(url) = url {
-				img { src: "{url}", alt: "", draggable: "false" }
-			} else {
-				div { class: "artwork-placeholder", {icons::artist()} }
-			}
-		}
-	}
-}
-
 /// The added accounts to switch between, and a button that adds one.
 #[component]
 fn AccountSwitcher(shown: Option<u64>, adding: bool) -> Element {
@@ -1170,28 +1102,12 @@ fn AccountBar(account: SoundCloudAccount, loading: bool, on_reload: EventHandler
 #[component]
 fn PlayAll(tracks: Rc<Vec<SoundCloudTrack>>) -> Element {
 	let ctx = use_ctx();
-	let first = tracks.iter().position(|t| t.playable);
-	let shuffled = Rc::clone(&tracks);
+	let (played, shuffled) = (Rc::clone(&tracks), Rc::clone(&tracks));
 	rsx! {
-		div { class: "page-actions",
-			button {
-				class: "button primary",
-				disabled: first.is_none(),
-				onclick: move |_| {
-					if let Some(first) = first {
-						ctx.play_soundcloud(&tracks, first);
-					}
-				},
-				{icons::play()}
-				span { "再生" }
-			}
-			button {
-				class: "button secondary",
-				disabled: first.is_none(),
-				onclick: move |_| ctx.shuffle_soundcloud(&shuffled),
-				{icons::shuffle()}
-				span { "シャッフル" }
-			}
+		streaming::PlayAll {
+			tracks,
+			on_play: move |first| ctx.play_soundcloud(&played, first),
+			on_shuffle: move |_| ctx.shuffle_soundcloud(&shuffled),
 		}
 	}
 }
@@ -1327,214 +1243,12 @@ pub fn SoundCloudPlaylistPage(id: u64) -> Element {
 	}
 }
 
-/// Shown while something loads from SoundCloud.
-#[component]
-fn Loading(message: String) -> Element {
-	rsx! {
-		div { class: "empty-state compact",
-			span { class: "spinner large" }
-			p { "{message}" }
-		}
-	}
-}
-
-/// Shown when something could not be loaded from SoundCloud.
-#[component]
-fn Failure(title: String, message: String, on_retry: EventHandler<()>) -> Element {
-	rsx! {
-		div { class: "empty-state compact",
-			div { class: "empty-icon", {icons::alert_circle()} }
-			h2 { "{title}" }
-			p { "{message}" }
-			button { class: "button secondary", onclick: move |_| on_retry.call(()),
-				span { "再試行" }
-			}
-		}
-	}
-}
-
-/// The found tracks. Only the rows near the screen are rendered.
+/// The found tracks.
 #[component]
 fn SoundCloudList(tracks: Rc<Vec<SoundCloudTrack>>) -> Element {
 	let ctx = use_ctx();
-	// SoundCloud id of the current track, and whether it plays.
-	let marker = use_memo(move || {
-		let state = ctx.state.read();
-		let current = state.current_track().and_then(|t| t.soundcloud_id());
-		(current, state.is_playing, state.buffering)
-	});
-	let saved = use_memo(move || {
-		let _ = (ctx.library_rev)();
-		ctx.state
-			.peek()
-			.tracks
-			.values()
-			.filter_map(|t| t.soundcloud_id())
-			.collect::<HashSet<u64>>()
-	});
-	let (current, playing, buffering) = marker();
-	let rows = use_virtual_rows(TRACK_ROW_HEIGHT);
-	let len = tracks.len();
-	let range = rows.range(len, None);
+	let list = Rc::clone(&tracks);
 	rsx! {
-		div { class: "track-table soundcloud-table", role: "table", "aria-rowcount": len + 1,
-			div { class: "track-row header no-album", role: "row", "aria-rowindex": 1,
-				div { class: "cell lead", role: "columnheader", "aria-label": "再生" }
-				div { class: "cell title", role: "columnheader", "曲名" }
-				div { class: "cell artist", role: "columnheader", "アーティスト" }
-				div { class: "cell actions", role: "columnheader", "aria-label": "操作" }
-				div { class: "cell duration", role: "columnheader", "aria-label": "再生時間", {icons::clock()} }
-			}
-			VirtualRowGroup {
-				rows,
-				len,
-				range: range.clone(),
-				class: "track-rows",
-				role: "rowgroup",
-				for (index , track) in tracks.iter().enumerate().skip(range.start).take(range.len()) {
-					SoundCloudRow {
-						key: "{track.id}",
-						track: track.clone(),
-						is_current: current == Some(track.id),
-						is_playing: playing && current == Some(track.id),
-						buffering: buffering && current == Some(track.id),
-						saved: saved.read().contains(&track.id),
-						stripe: index % 2 == 0,
-						row_index: index + 2,
-						on_play: {
-							let tracks = Rc::clone(&tracks);
-							move |_| ctx.play_soundcloud(&tracks, index)
-						},
-					}
-				}
-			}
-		}
-	}
-}
-
-/// One found track.
-#[component]
-fn SoundCloudRow(
-	track: SoundCloudTrack,
-	is_current: bool,
-	is_playing: bool,
-	buffering: bool,
-	saved: bool,
-	stripe: bool,
-	row_index: usize,
-	on_play: EventHandler<()>,
-) -> Element {
-	let ctx = use_ctx();
-	let duration = format_duration(track.duration_secs);
-	let class = format!(
-		"track-row no-album soundcloud-row{}{}{}",
-		if is_current { " current" } else { "" },
-		if stripe { " stripe" } else { "" },
-		if track.playable { "" } else { " unavailable" },
-	);
-	let play_label = if is_current && is_playing {
-		format!("「{}」を一時停止", track.title)
-	} else {
-		format!("「{}」を再生", track.title)
-	};
-	let (next_track, queue_track, save_track) = (track.clone(), track.clone(), track.clone());
-	let save_label = if saved {
-		"ライブラリに追加済み"
-	} else {
-		"ライブラリに追加"
-	};
-
-	rsx! {
-		div {
-			class,
-			role: "row",
-			"aria-rowindex": row_index,
-			"aria-current": if is_current { "true" } else { "false" },
-			"aria-disabled": if track.playable { "false" } else { "true" },
-			ondoubleclick: move |_| on_play.call(()),
-			div { class: "cell lead", role: "cell",
-				div { class: "artwork thumb",
-					if let Some(url) = track.thumbnail_url() {
-						img { src: "{url}", alt: "", loading: "lazy", draggable: "false" }
-					} else {
-						div { class: "artwork-placeholder", {icons::music_note()} }
-					}
-				}
-				if is_current {
-					div { class: "lead-now",
-						if buffering {
-							span { class: "spinner" }
-						} else {
-							Equalizer { playing: is_playing }
-						}
-					}
-				}
-				if track.playable {
-					button {
-						class: "lead-play",
-						title: if is_current && is_playing { "一時停止" } else { "再生" },
-						"aria-label": play_label,
-						ondoubleclick: move |event| event.stop_propagation(),
-						onclick: move |_| {
-							if is_current {
-								ctx.toggle_play();
-							} else {
-								on_play.call(());
-							}
-						},
-						if is_current && is_playing {
-							{icons::pause()}
-						} else {
-							{icons::play()}
-						}
-					}
-				}
-			}
-			div { class: "cell title", role: "cell",
-				span { class: "ellipsis", title: "{track.title}", "{track.title}" }
-				if !track.playable {
-					span { class: "row-tag", "再生不可" }
-				} else if track.preview_only {
-					span { class: "row-tag", title: "SoundCloud では試聴部分のみ再生できます", "試聴" }
-				}
-			}
-			div { class: "cell artist", role: "cell",
-				span { class: "ellipsis", title: "{track.artist}", "{track.artist}" }
-			}
-			div {
-				class: "cell actions",
-				role: "cell",
-				ondoubleclick: move |event| event.stop_propagation(),
-				button {
-					class: "row-action",
-					title: "次に再生",
-					"aria-label": "「{track.title}」を次に再生",
-					disabled: !track.playable,
-					onclick: move |_| ctx.queue_soundcloud(&next_track, true),
-					{icons::play_next()}
-				}
-				button {
-					class: "row-action",
-					title: "キューに追加",
-					"aria-label": "「{track.title}」をキューに追加",
-					disabled: !track.playable,
-					onclick: move |_| ctx.queue_soundcloud(&queue_track, false),
-					{icons::play_last()}
-				}
-				button {
-					class: if saved { "row-action saved" } else { "row-action" },
-					title: save_label,
-					"aria-label": "{save_label}：「{track.title}」",
-					disabled: saved || !track.playable,
-					onclick: move |_| ctx.save_soundcloud(&save_track),
-					if saved {
-						{icons::check()}
-					} else {
-						{icons::plus()}
-					}
-				}
-			}
-			div { class: "cell duration", role: "cell", "{duration}" }
-		}
+		StreamList { tracks, on_action: move |action| ctx.soundcloud_row_action(&list, action) }
 	}
 }

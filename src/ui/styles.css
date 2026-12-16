@@ -1548,6 +1548,35 @@ p {
 	font-size: 12px;
 }
 
+.youtube-setup {
+	display: flex;
+	align-items: flex-start;
+	gap: 8px;
+	margin: 4px 0 16px;
+	font-size: 13px;
+	line-height: 1.6;
+}
+
+.youtube-setup svg {
+	flex: none;
+	width: 16px;
+	height: 16px;
+	margin-top: 2px;
+}
+
+.youtube-setup code {
+	display: inline-block;
+	margin-left: 4px;
+	padding: 1px 6px;
+	border-radius: 5px;
+	background: var(--fill);
+	color: var(--text);
+	font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+	font-size: 12px;
+	user-select: text;
+	-webkit-user-select: text;
+}
+
 .spinner.soundcloud-more {
 	width: 14px;
 	height: 14px;

@@ -1,5 +1,5 @@
 //! Information looked up on the internet: artist images from Deezer, and from SoundCloud for
-//! artists that Deezer has none of; and tracks streamed from SoundCloud.
+//! artists that Deezer has none of; and tracks streamed from SoundCloud and YouTube.
 //!
 //! For artist images only artist names and album titles are sent; track titles are compared on
 //! this computer. Lookups block, so callers run them on a blocking thread; [`pending_lookups`]
@@ -7,7 +7,8 @@
 //!
 //! [`SoundCloudCatalog`] searches SoundCloud for the terms the user enters,
 //! [`SoundCloudAccountCache`] keeps the likes and playlists of accounts between runs, and
-//! [`SoundCloudStreams`] downloads the tracks the user plays.
+//! [`SoundCloudStreams`] downloads the tracks the user plays. [`YouTubeCatalog`] does the same for
+//! YouTube through yt-dlp ([`ytdlp`]), and [`Streams`] downloads from either service.
 
 mod client;
 mod deezer;
@@ -16,6 +17,11 @@ mod soundcloud_api;
 mod soundcloud_cache;
 mod soundcloud_catalog;
 mod soundcloud_stream;
+mod stream_cache;
+mod streams;
+mod youtube_catalog;
+mod youtube_stream;
+pub mod ytdlp;
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,6 +31,13 @@ pub use soundcloud_catalog::{
 	AccountPlaylists, Opened, SoundCloudCatalog, SoundCloudPlaylist, SoundCloudTrack, is_soundcloud_url,
 };
 pub use soundcloud_stream::{MAX_CACHE_BYTES, SoundCloudStreams};
+pub use streams::Streams;
+pub use youtube_catalog::{
+	Opened as YouTubeOpened, YouTubeCatalog, YouTubePlaylist, YouTubeTrack, YouTubeUrl, is_playlist_id, is_youtube_url,
+	parse_youtube_url,
+};
+pub use youtube_stream::YouTubeStreams;
+pub use ytdlp::YouTubeError;
 
 use crate::audio::metadata::{UNKNOWN_ALBUM, UNKNOWN_ARTIST};
 use crate::domain::{ArtistImage, ArtistSummary, Track, TrackId, VARIOUS_ARTISTS, artist_key};

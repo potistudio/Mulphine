@@ -29,6 +29,7 @@ pub fn Sidebar() -> Element {
 				(Route::Albums, Route::Albums | Route::AlbumDetail(_)) => true,
 				(Route::Artists, Route::Artists | Route::ArtistDetail(_)) => true,
 				(Route::SoundCloud, Route::SoundCloud | Route::SoundCloudPlaylist(_)) => true,
+				(Route::YouTube, Route::YouTube | Route::YouTubePlaylist(_)) => true,
 				(a, b) => a == b,
 			}
 	};
@@ -36,6 +37,7 @@ pub fn Sidebar() -> Element {
 	let albums_active = is_active(&Route::Albums);
 	let artists_active = is_active(&Route::Artists);
 	let soundcloud_active = is_active(&Route::SoundCloud);
+	let youtube_active = is_active(&Route::YouTube);
 
 	rsx! {
 		aside { class: "sidebar",
@@ -76,6 +78,12 @@ pub fn Sidebar() -> Element {
 						active: soundcloud_active,
 						route: Route::SoundCloud,
 						icon: icons::cloud(),
+					}
+					NavItem {
+						label: "YouTube",
+						active: youtube_active,
+						route: Route::YouTube,
+						icon: icons::video(),
 					}
 				}
 				div { class: "nav-section",

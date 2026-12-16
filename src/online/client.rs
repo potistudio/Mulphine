@@ -154,10 +154,24 @@ impl Http {
 	/// Sends a GET request for `url` with the `query` parameters and returns the body, which may
 	/// not exceed `limit` bytes.
 	pub(super) fn get(&self, url: &str, query: &[(&str, &str)], limit: u64) -> Result<Vec<u8>, LookupError> {
+		self.get_with_headers(url, query, &[], limit)
+	}
+
+	/// Like [`Self::get`], with the request `headers`, such as `Range`.
+	pub(super) fn get_with_headers(
+		&self,
+		url: &str,
+		query: &[(&str, &str)],
+		headers: &[(&str, &str)],
+		limit: u64,
+	) -> Result<Vec<u8>, LookupError> {
 		self.wait_for_turn();
 		let mut request = self.agent.get(url);
 		for (key, value) in query {
 			request = request.query(key, value);
+		}
+		for (name, value) in headers {
+			request = request.header(*name, *value);
 		}
 		let mut response = request.call()?;
 		Ok(response.body_mut().with_config().limit(limit).read_to_vec()?)

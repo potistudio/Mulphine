@@ -16,7 +16,7 @@ use super::engine::AudioSource;
 /// How long a waiting read sleeps before it checks again whether its download was cancelled.
 const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Downloads streamed tracks ([`AudioSource::SoundCloud`]) to local files.
+/// Downloads streamed tracks ([`AudioSource::SoundCloud`], [`AudioSource::YouTube`]) to local files.
 pub trait StreamFetcher: Send + Sync {
 	/// Blocks until the audio of `source` is in a local file, and returns that file.
 	///
@@ -267,21 +267,17 @@ mod tests {
 		assert_eq!(samples, expected);
 	}
 
-	/// Run with `cargo test -- --ignored soundcloud_growing` to play a SoundCloud track from the
-	/// live service while it downloads.
-	#[test]
-	#[ignore = "sends requests to soundcloud.com"]
-	fn soundcloud_growing_download_decodes_and_seeks_forward() {
+	/// Plays `source` from a live service while `streams` download it: decodes it once 20 seconds
+	/// are there, seeks forward, and plays the rest to the end of the complete download.
+	fn play_growing_download(streams: Arc<dyn StreamFetcher>, source: AudioSource) {
 		use rodio::Source;
 
-		let dir = tempfile::tempdir().unwrap();
-		let streams = Arc::new(crate::online::SoundCloudStreams::new(dir.path().to_owned()));
 		let progress = Arc::new(StreamProgress::default());
 		let cancelled = Arc::new(AtomicBool::new(false));
 		let download = {
 			let (progress, cancelled) = (Arc::clone(&progress), Arc::clone(&cancelled));
 			thread::spawn(move || {
-				let result = streams.fetch(&AudioSource::SoundCloud(293), &progress, &cancelled);
+				let result = streams.fetch(&source, &progress, &cancelled);
 				progress.finish(result.clone().map(drop));
 				result
 			})
@@ -290,6 +286,7 @@ mod tests {
 		let file = loop {
 			match progress.buffered() {
 				Some((file, seconds)) if seconds >= Duration::from_secs(20) => break file,
+				_ if download.is_finished() => panic!("the download ended before 20 s: {:?}", download.join().unwrap()),
 				_ if std::time::Instant::now() > deadline => panic!("nothing was downloaded"),
 				_ => thread::sleep(Duration::from_millis(20)),
 			}
@@ -303,5 +300,26 @@ mod tests {
 		assert!(path.is_file());
 		// The rest plays to the end of the complete download.
 		assert!(decoder.count() > 44_100);
+	}
+
+	/// Run with `cargo test -- --ignored soundcloud_growing` to play a SoundCloud track from the
+	/// live service while it downloads.
+	#[test]
+	#[ignore = "sends requests to soundcloud.com"]
+	fn soundcloud_growing_download_decodes_and_seeks_forward() {
+		let dir = tempfile::tempdir().unwrap();
+		let streams = Arc::new(crate::online::SoundCloudStreams::new(dir.path().to_owned()));
+		play_growing_download(streams, AudioSource::SoundCloud(293));
+	}
+
+	/// Run with `cargo test -- --ignored youtube_growing` to play the audio of a YouTube video,
+	/// found by the installed yt-dlp, while it downloads. The video is an hour long, because the
+	/// few ranges of a short one arrive together and end the download before it can be played.
+	#[test]
+	#[ignore = "runs yt-dlp, which sends requests to youtube.com"]
+	fn youtube_growing_download_decodes_and_seeks_forward() {
+		let dir = tempfile::tempdir().unwrap();
+		let streams = Arc::new(crate::online::YouTubeStreams::new(dir.path().to_owned()));
+		play_growing_download(streams, AudioSource::YouTube("C5dOIYD7TeU".to_owned()));
 	}
 }
